@@ -1,0 +1,19 @@
+# Dex team baseline Ruff config.
+line-length = 100
+target-version = "py311"  # setup.py python_requires; utils/recovery.py uses add_note (PEP 678)
+
+[lint]
+select = ["E", "W", "F", "I"]
+ignore = ["E501"]  # line length handled by formatter
+
+[lint.per-file-ignores]
+"__init__.py" = ["F401"]  # unused imports in __init__ are re-exports
+
+[lint.isort]
+# dex-rl installs two top-level packages from src/ (see setup.py): the library
+# and the block-graph framework it builds on.
+known-first-party = ["dex_rl", "neural_blocks"]
+
+[format]
+quote-style = "double"
+indent-style = "space"

@@ -1,0 +1,15 @@
+type: MLPEncoderBlock
+input_dim: ???
+hidden_dims: ???
+activation: elu
+# LayerNorm placement: false (the long-standing behaviour), true (after every
+# linear), or first (after the first linear only). The preset is the single
+# source of the default -- the block has no dataclass default -- so every
+# resolved run config records the value it was built with.
+interlayer_norm: false
+# A different activation for the first linear only (e.g. tanh on a normalized
+# first layer, relu after); null keeps `activation` throughout. Preset-sourced
+# like interlayer_norm.
+first_activation: null
+inputs: ???
+outputs: ???

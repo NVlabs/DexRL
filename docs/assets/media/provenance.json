@@ -1,0 +1,64 @@
+{
+  "schema_version": 2,
+  "description": "Project website clips are copied byte-for-byte at their published playback speeds. The feet-box-lift poster uses an SVG viewport over a lossless extracted frame; its derivation is recorded per asset.",
+  "source": {
+    "format": "published-site",
+    "attribution": "Media authored by NVIDIA for the DexScale paper",
+    "git": {
+      "commit": "eb99926eda0a425ce929f2bb1487dcfbc1c55758",
+      "source_directory": "public",
+      "dirty": false
+    },
+    "metadata_files": {
+      "index.html": "0411196cb58205d0d7cf7d1faa3f3dc69c8e8272bc987766496329cc1a679ffd",
+      "app.js": "00e62f50860288f7b6bcee8276a4f6d45c7f4cb48e8a557b789d9bcf01fd50db"
+    },
+    "content_sha256": "820c49d2360c83f547325eb287a53d0b576e4f9a576c82652f800410b5e82ab7"
+  },
+  "assets": [
+    {
+      "file": "rizon-physx-v4.mp4",
+      "source": "media/rizon-physx-v4.mp4",
+      "source_commit": "28adfb4ec2ce4eeff4c6912801f43b2cefd69c34",
+      "clip": "rizon-physx-v4",
+      "notes": "Rizon–Sharpa Lift. Recorded PhysX simulation through a geometric fabric.",
+      "sha256": "6fe1f422bf4e16c4f5c05911ab289875b45e19eebe8e0e538f897521ef913d3f",
+      "bytes": 1405032
+    },
+    {
+      "file": "rizon-physx-v4.webp",
+      "source": "media/rizon-physx-v4.webp",
+      "source_commit": "28adfb4ec2ce4eeff4c6912801f43b2cefd69c34",
+      "clip": "rizon-physx-v4",
+      "notes": "Rizon–Sharpa Lift. Recorded PhysX simulation through a geometric fabric.",
+      "sha256": "0c107ce86d5cccd9968e5773e48de918896e577a564f431a7930b5b14a0ae9a3",
+      "bytes": 67284
+    },
+    {
+      "file": "fmb-assembly.mp4",
+      "source": "media/fmb-assembly.mp4",
+      "source_commit": "28adfb4ec2ce4eeff4c6912801f43b2cefd69c34",
+      "clip": "fmb-assembly",
+      "notes": "Peg Insertion. Recorded H2 insertion policy in simulation.",
+      "sha256": "ed7fcc708e5c2a9714beb3f4c1802b37336bff86f9483cb3cb0cca86f886c1e5",
+      "bytes": 17356802
+    },
+    {
+      "file": "barbox-gym.mp4",
+      "source": "media/barbox-gym.mp4",
+      "source_commit": "28adfb4ec2ce4eeff4c6912801f43b2cefd69c34",
+      "clip": "barbox-gym",
+      "notes": "Feet Box Lift. Recorded bar-hanging and box-lifting policies in simulation.",
+      "sha256": "474201f607e9f84741093d91c99dd81412844948e8633eb4a445eef89a9cbc23",
+      "bytes": 6629128
+    }
+  ],
+  "additional_sources": [
+    {
+      "attribution": "Media authored by NVIDIA for the DexScale paper",
+      "commit": "28adfb4ec2ce4eeff4c6912801f43b2cefd69c34",
+      "source_directory": "public",
+      "notes": "New skill clips and their original posters were verified clean against this revision. The website HTML and paper working-tree edits were not used. Individual new assets name source_commit."
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+NVIDIA logo assets
+
+Copied unchanged from the DexScale paper website repository at commit
+28adfb4ec2ce4eeff4c6912801f43b2cefd69c34. The SVGs preserve the complete
+eyemark and wordmark, original proportions and green/black or green/white colors.
+
+nvidia-logo.svg
+  Source: public/media/nvidia-logo.svg
+  SHA-256: fc994408085975cdfed8af51f39937578e2cbbf0e3abddbdfebc6aff5c14d247
+
+nvidia-logo-white.svg
+  Source: public/media/nvidia-logo-white.svg
+  SHA-256: 64bdf717dc7fbf4d696ef1594b1db8d801ab8cd1b5c3c07abb9b25fedf495af5
+
+Brand reference: https://www.nvidia.com/en-us/about-nvidia/legal-info/logo-brand-usage/
+NVIDIA and the NVIDIA logo are trademarks of NVIDIA Corporation.
+
+dexrl-mark.svg
+  Original DexRL mark drawn for this documentation: two nodes joined by a loop
+  with arrows. NVIDIA-authored, distributed under the licence of this repository.
+  SHA-256: 363afb1fa78c6a2ba21cd6dc41ca69309ca75294cba1a8b83655cf30698db70b

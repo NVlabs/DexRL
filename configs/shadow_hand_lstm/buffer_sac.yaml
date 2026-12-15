@@ -1,0 +1,3 @@
+window_mode: logical  # default | trailing
+capacity_slots: 749568  # 183 rounds of 4096 envs x T=4 = 2,998,272 transitions (the tuned 3M ring)
+learner_read: zero_copy  # copy_out requires a multi-process host

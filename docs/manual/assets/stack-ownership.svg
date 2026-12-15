@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 760" role="img" aria-labelledby="title description">
+  <title id="title">Isaac Lab, DexRL and DexScale: shared definitions, two execution hosts</title>
+  <desc id="description">Isaac Lab owns tasks and simulation. DexRL owns algorithms, policy models and replay rules. DexScale owns distributed runtime orchestration. Task and learning definitions can run locally with DexRL or across independent simulation workers and learners with DexScale. Distributed execution requires appropriate placement, batch sizes and replay geometry.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10Z" fill="#23805a"/></marker>
+    <style>
+      text { font-family: Inter, "Segoe UI", Arial, sans-serif; fill: #202e32; }
+      .eyebrow { font-size: 16px; font-weight: 700; letter-spacing: 2px; fill: #49625b; }
+      .heading { font-size: 32px; font-weight: 700; letter-spacing: -.7px; }
+      .card-title { font-size: 27px; font-weight: 700; }
+      .subhead { font-size: 19px; font-weight: 600; }
+      .body { font-size: 19px; fill: #465958; }
+      .small { font-size: 17px; fill: #526564; }
+      .white { fill: #fff; }
+      .icon { fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+  <rect width="1080" height="760" rx="22" fill="#f5f8f6"/>
+  <text class="eyebrow" x="42" y="43">THE ROBOT LEARNING STACK</text>
+  <text class="heading" x="42" y="86">One task. Shared learning definitions. Two hosts.</text>
+  <rect x="42" y="120" width="316" height="286" rx="18" fill="#fff" stroke="#bed9d5"/>
+  <rect x="42" y="120" width="316" height="7" rx="3" fill="#17867b"/>
+  <g transform="translate(66 148)" color="#17867b" class="icon"><path d="M0 34h45M5 34V25h12l8-13 12 6v16M17 25l-8-8 10-13 12 6M31 10l7-5 8 5-8 8"/><circle cx="19" cy="5" r="4"/><circle cx="25" cy="13" r="4"/></g>
+  <text class="card-title" x="66" y="225">Isaac Lab</text>
+  <text class="subhead" x="66" y="257">Define the environment</text>
+  <text class="body" x="66" y="295">Tasks · observations · rewards</text>
+  <text class="body" x="66" y="325">Actions · assets · sensors</text>
+  <path d="M66 347H334" stroke="#dbe7e2"/>
+  <text class="small" x="66" y="377">Isaac Sim / physics backends</text>
+  <rect x="382" y="120" width="316" height="286" rx="18" fill="#fff" stroke="#c9dcb6"/>
+  <rect x="382" y="120" width="316" height="7" rx="3" fill="#76b900"/>
+  <g transform="translate(406 148)" color="#578900" class="icon"><path d="M7 6l17 12L7 34m17-16L41 6M24 18l17 16"/><circle cx="7" cy="6" r="5" fill="#fff"/><circle cx="7" cy="34" r="5" fill="#fff"/><circle cx="24" cy="18" r="5" fill="#fff"/><circle cx="41" cy="6" r="5" fill="#fff"/><circle cx="41" cy="34" r="5" fill="#fff"/></g>
+  <text class="card-title" x="406" y="225">DexRL</text>
+  <text class="subhead" x="406" y="257">Define how policies learn</text>
+  <text class="body" x="406" y="295">Algorithms · policy models</text>
+  <text class="body" x="406" y="325">Replay rules · optimization</text>
+  <path d="M406 347H674" stroke="#dbe7e2"/>
+  <text class="small" x="406" y="377">Algorithm · Buffer · TensorSpec</text>
+  <rect x="722" y="120" width="316" height="286" rx="18" fill="#183b32"/>
+  <rect x="722" y="120" width="316" height="7" rx="3" fill="#76b900"/>
+  <g transform="translate(746 148)" color="#a7df6c" class="icon"><rect x="0" y="0" width="19" height="13" rx="3"/><rect x="29" y="0" width="19" height="13" rx="3"/><rect x="14" y="27" width="19" height="13" rx="3"/><path d="M9 13v7h30v-7M24 20v7"/></g>
+  <text class="card-title white" x="746" y="225">DexScale</text>
+  <text class="subhead white" x="746" y="257">Coordinate execution</text>
+  <text class="body" style="fill:#dce9df" x="746" y="295">Persistent simulation workers</text>
+  <text class="body" style="fill:#dce9df" x="746" y="325">Learners · GPU data exchange</text>
+  <path d="M746 347H1014" stroke="#416453"/>
+  <text class="small" style="fill:#c6decd" x="746" y="377">Experiment and lifecycle control</text>
+  <path d="M200 406V440H540M540 406V465" fill="none" stroke="#23805a" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <path d="M880 406V552" fill="none" stroke="#23805a" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <text class="small" x="900" y="478">Orchestrates</text>
+  <rect x="308" y="472" width="464" height="40" rx="20" fill="#e6efe8"/>
+  <text class="subhead" x="540" y="499" text-anchor="middle">Reuse task and learning definitions</text>
+  <path d="M540 512V535H792V552" fill="none" stroke="#23805a" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <path d="M540 535H288V552" fill="none" stroke="#23805a" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <rect x="42" y="560" width="492" height="126" rx="16" fill="#fff" stroke="#cbdad1"/>
+  <text class="card-title" x="66" y="600">Local training</text>
+  <text class="body" x="66" y="633">DexRL collector + algorithm + SlotBuffer</text>
+  <text class="small" x="66" y="662">A direct path from an Isaac Lab task to a policy</text>
+  <rect x="558" y="560" width="480" height="126" rx="16" fill="#edf4e5" stroke="#b5cc9c"/>
+  <text class="card-title" x="582" y="600">Distributed training</text>
+  <text class="body" x="582" y="633">Independent rollout and learner processes</text>
+  <text class="small" x="582" y="662">DexScale hosts the shared Buffer implementation</text>
+  <text class="small" x="42" y="726">Configure placement, batch sizes and replay geometry for the chosen execution topology.</text>
+</svg>

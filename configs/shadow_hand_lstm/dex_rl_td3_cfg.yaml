@@ -1,0 +1,179 @@
+# TD3 on the OpenAI-LSTM shadow hand with a DISTRIBUTIONAL (C51) critic.
+#
+# TUNED Oct 2026 (wall-clock study). Every knob TD3 shares with SAC
+# takes the tuned SAC value from dex_rl_sac_cfg.yaml beside this file (horizon, n_step, batch, gradient
+# steps, grad norm, tau, learning rates, support, reward scaling, ring, num_updates, recurrent geometry,
+# networks -- the critic is SAC's: LSTM 768 + MLP 512, then the six-layer post-fusion MLP; shallower
+# critics lift off 10-40 minutes later or never, measured Oct 5). The TD3-only knobs come from a 4 x 3 x 4
+# grid (target noise std x clip x exploration sigma, 2 seeds per cell) on one L40S at
+# 4096 envs with the recorded, compiled gradient step: the LSTM needs a large smoothing noise (std 0.1 barely
+# learns) and a small exploration sigma (0.1 and above lose 2-3k). The grid's best cell, noise 0.33 clipped at
+# 2 std, read 12837 at the 110-minute budget over 2 seeds but STALLED 2 of 5 confirmation seeds: the early per-step reward is negative and grows with episode length, so an actor
+# that commits to dropping the cube in its first minutes makes every episode identical, the critic flattens,
+# dQ/da vanishes and sigma 0.06 never finds a grasp again. Smoothing noise 0.5 clipped at 1.0 removes the
+# stall: 15 of 15 seeds lifted off at 20-38 minutes; 10-seed
+# mean 12824 [12697-12936], AUC 9172, vs PPO 10769 and the tuned SAC 12393 / 7603. The ant and FF files keep
+# 0.33 / 0.66: 0.5 cost the FF hand ~200 in the grid and ant was flat. (A uniform-action warm-up lifted 14 of
+# 15.) batch_size counts WINDOWS: 2048 windows x seq_length 4 = 8192 transitions.
+#
+# CRITIC (Oct 7 2026): the Ni et al. / LSTM-TD3 recurrent critic shared by both Q heads, exactly as dex_rl_sac_cfg.yaml documents
+# (one trunk: obs embedder 256 -> LSTM 768 -> LayerNorm, plus a shortcut embedding of the current (critic_obs, action); six-layer ReLU
+# heads per member; C51). Measured against the previous critic on one L40S, 5 seeds each, same sha and day: tail 12781 +-85 vs 12798 +-93 (a tie: 2 seed pairs up, 2 down, 1 equal), AUC 9425 +-820
+# vs 8702 +-918 (+8 %), 33.5k vs 31.6k fps, 10.1 vs 10.5 GiB, every seed lifted off (the previous critic had two late seeds). Kept
+# identical to the SAC critic so the two shadow LSTM configs share one critic.
+# At 4 ranks (the CI tier ci-shadowhand-lstm-td3-multigpu: eager DDP, ~160-minute budget, mid-climb, no reward floor) two
+# paired runs against the previous critic on L40S GPUs read a tie and a loss on the last-10 % mean (10296 vs 10426
+# at seed 43, 9271 vs 10599 at seed 42; peaks 12498 vs 12111 and 11164 vs 12459, Oct 9-12 2026) -- two seeds, so the
+# 4-rank spread is thinly characterized; the default rests on the single-GPU full-budget evidence above.
+algorithm: td3
+rollout_horizon: 4   # logical windows link slots for seq_length + n_step
+
+# 183 rounds of 4096 envs x T=4 = 749,568 slots = 2,998,272 transitions (the 3M ring: lift-off is
+# replay-retention-limited here -- the 3M ring lifts off 9 minutes earlier than 1M under SAC).
+buffer:
+  window_mode: logical
+  capacity_slots: 749568
+  learner_read: zero_copy
+save_interval: 200
+save_best_after: 100
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+critic_obs_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/lstm.yaml
+      input_dim: ${obs_dim}
+      lstm_units: 1024
+      mlp_units: [512]
+      activation: relu
+      inputs: {x: obs, dones: _dones}
+      predict_inputs: {x: obs}
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 512
+      action_dim: ${action_dim}
+      sigma_mode: fixed
+      fixed_sigma: 0.06
+      log_std_bounds: [-5.0, 2.0]
+      squash: truncated
+      tanh_loc: true
+      action_bounds: ???
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        mode: mode
+        log_prob: log_prob
+        entropy: entropy
+q_critic:
+  num_critics: 2
+  normalize_input: true
+  optimizer: {type: torch.optim.Adam, lr: 2.0e-4, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  obs_specs:
+    critic_obs: {shape: ['${critic_obs_dim}'], dtype: float32}
+  trunk:
+    # Shared by both Q heads; built once, one Polyak copy, unrolled once per use (the header, and dex_rl_sac_cfg.yaml).
+    graph:
+      memory:
+        # Ni's observation embedder (Linear 256 + ReLU, the block's pre-MLP) -> LSTM 768 -> LayerNorm.
+        _include: ../blocks/encoders/lstm.yaml
+        input_dim: ${critic_obs_dim}
+        lstm_units: 768
+        mlp_units: [256]
+        activation: relu
+        before_mlp: false
+        concat_input: false
+        concat_output: false
+        inputs: {x: critic_obs, dones: _dones}
+        predict_inputs: {x: critic_obs}
+        outputs: {embedding: q_mem}
+      sa:
+        _include: ../blocks/fusion/concat.yaml
+        inputs: [critic_obs, action]
+        outputs: [q_sa]
+      shortcut:
+        # Ni's current_shortcut_embedder: the current (obs, action) through one Linear 256 + ReLU.
+        _include: ../blocks/encoders/mlp.yaml
+        input_dim: ${eval:'${critic_obs_dim} + ${action_dim}'}
+        hidden_dims: [256]
+        activation: relu
+        inputs: [q_sa]
+        outputs: {embedding: q_cur}
+      joint:
+        _include: ../blocks/fusion/concat.yaml
+        inputs: [q_mem, q_cur]
+        outputs: [q_joint]
+  graph:
+    # Per member: the tuned critic's post-MLP over the joint embedding, then the tuned categorical head.
+    head:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: 1024   # 768 + 256
+      hidden_dims: [1024, 1024, 512, 256, 128, 64]
+      interlayer_norm: true
+      activation: relu   # as the trunk (the header explains the ELU miss)
+      inputs: [q_joint]
+      outputs: {embedding: q_head_in}
+    q_head:
+      _include: ../blocks/value_heads/categorical.yaml
+      input_dim: 64
+      num_atoms: 121
+      v_min: -4.4
+      v_max: 4.4
+      inputs: {emb: q_head_in}
+      outputs: {value: value}
+algo_cfg:
+  replay:
+    min_complete_slots: 8192      # the floor: two rounds hold the seq_length + n_step = 5 span at T=4
+  policy_loss: td3
+  actor_action: mode
+  actor_q_reduction: min
+  gamma: 0.998
+  n_step: 1
+  # Counts WINDOWS: 2048 windows x seq_length 4 = 8192 transitions per gradient step.
+  batch_size: 2048
+  gradient_steps: 8
+  policy_delay: 1
+  max_grad_norm: 1.0
+  q_divergence_limit: 1000000.0
+  optimizer: {type: torch.optim.Adam, lr: 1.0e-3, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  target:
+    tau: 0.05
+    update_freq: 1
+    reduction: min
+    policy_source: lagged
+    # std / clip in units of the action half-range. Larger than the ant / FF files' 0.33 / 0.66 on purpose:
+    # the lift-off fix (header), 15 of 15 seeds vs 3 of 5 at 0.33.
+    action_noise: {std: 0.5, clip: 1.0}
+  entropy:
+    enabled: false
+  recurrent:
+    seq_length: 4
+    burn_in: 0
+    state_init: zero
+    critic_state_init: zero
+    stride: 2          # windows overlap by half, as SAC's
+  normalization:
+    obs: {enabled: true, clip: 5.0}
+    # PPO's constant for this task, as the shipped TD3 config also uses. Measured 2026-10-02: the shipped
+    # TD3 shadow configs under the recorded step reach 12.3k (FF) / 12.5k (LSTM) at the wall-clock budgets,
+    # while the return_std study's best point reached 10.4k / 11.3k -- the running divisor chases the
+    # task's 10-100x return growth; a fixed scale is stationary.
+    reward: {enabled: true, mode: scalar, scale: 0.01}
+  num_updates: 13556                # the 110-minute budget on an L40S (timing model); the cosine anneal lands there
+  amp: false
+  compile_mode: default
+  cuda_graph: true

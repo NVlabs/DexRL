@@ -1,0 +1,179 @@
+# SAC on the OpenAI-LSTM shadow hand with a DISTRIBUTIONAL (C51) critic.
+#
+# TUNED Oct 2026 (wall-clock study): the LSTM hand is its OWN case
+# (the shared feed-forward centre does not learn here): CARBS over support, rates, batch, gradient
+# steps, tau and the recurrent geometry, then a 5-seed confirmation and ring arms on one L40S
+# at 4096 envs with the recorded, compiled gradient step. At the 110-minute budget:
+# 12393 reward (2 seeds; 12563 mean over 5 seeds with a 1M ring) vs PPO 10769 and the previous config
+# 12078 under the same execution; PPO's level is reached in 45 min (PPO itself: 48 min). batch_size
+# counts WINDOWS (2048 x seq_length 4 = 8192 transitions). The 3M ring lifts off 9 min earlier than 1M
+# (+9% AUC) for 1.9 GiB; n_step > 1, burn-in and horizon 8 all hurt; supports <= +-3.5 are unstable.
+#
+# CRITIC (Oct 7 2026): the recurrent critic of Ni et al. (2110.05038) / LSTM-TD3 -- one recurrence SHARED by both Q heads
+# (q_critic.trunk: critic_obs -> Linear 256 + ReLU (Ni's observation embedder = the LSTM block's pre-MLP) -> LSTM 768 -> LayerNorm),
+# beside a "shortcut" embedding of the CURRENT (critic_obs, action) (Linear 256 + ReLU, Ni's current_shortcut_embedder; the action
+# reaches Q through its own branch and never enters the recurrence), the two concatenated into the six-layer per-member heads (ReLU,
+# LayerNorm) and the C51 head. The trunk unrolls once per use instead of once per member. Measured against the previous critic (two
+# independent LSTM 768 critics) on one L40S, 5 seeds each, same sha and day:
+# tail (last 10 % of the reward curve) 12797 +-69 vs 12676 +-66 -- higher on every seed pair; AUC 9345 +-78 vs 7944 +-483 (+18 %);
+# 34.5k vs 30.6k fps; 10.2 vs 10.8 GiB; no stall. The heads are ReLU on purpose: with the mlp preset's ELU the same critic lost on every
+# seed (tail 12059, AUC 6880).
+algorithm: sac
+rollout_horizon: 4   # logical windows link slots for burn_in + seq_length + n_step
+
+# 183 rounds of 4096 envs x T=4 = 749,568 slots = 2,998,272 transitions (the 3M ring).
+buffer:
+  _include: buffer_sac.yaml
+save_interval: 200
+save_best_after: 100
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+critic_obs_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/lstm.yaml
+      input_dim: ${obs_dim}
+      lstm_units: 1024
+      mlp_units: [512]
+      activation: relu
+      inputs: {x: obs, dones: _dones}
+      predict_inputs: {x: obs}
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 512
+      action_dim: ${action_dim}
+      sigma_mode: predicted_diagonal
+      log_std_bounds: [-5.0, 2.0]
+      squash: tanh
+      action_bounds: ???
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        mode: mode
+        log_prob: log_prob
+        entropy: entropy
+q_critic:
+  num_critics: 2
+  normalize_input: true
+  optimizer: {type: torch.optim.Adam, lr: 2.0e-4, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  obs_specs:
+    critic_obs: {shape: ['${critic_obs_dim}'], dtype: float32}
+  trunk:
+    # Shared by both Q heads; built once, one Polyak copy, unrolled once per use.
+    graph:
+      memory:
+        # Ni's observation embedder (Linear 256 + ReLU, the block's pre-MLP) -> LSTM 768 -> LayerNorm.
+        _include: ../blocks/encoders/lstm.yaml
+        input_dim: ${critic_obs_dim}
+        lstm_units: 768
+        mlp_units: [256]
+        activation: relu
+        before_mlp: false
+        concat_input: false
+        concat_output: false
+        inputs: {x: critic_obs, dones: _dones}
+        predict_inputs: {x: critic_obs}
+        outputs: {embedding: q_mem}
+      sa:
+        # The action joins beside the recurrence, never inside it, so the LSTM state summarizes the
+        # observation history alone and one unroll serves both the stored action of the TD loss and
+        # the policy's action in the actor loss.
+        _include: ../blocks/fusion/concat.yaml
+        inputs: [critic_obs, action]
+        outputs: [q_sa]
+      shortcut:
+        # Ni's current_shortcut_embedder: the current (obs, action) through one Linear 256 + ReLU. The
+        # action must pass through a hidden layer before the value: wired straight into the head, Q is
+        # affine in the action and the actor collapses.
+        _include: ../blocks/encoders/mlp.yaml
+        input_dim: ${eval:'${critic_obs_dim} + ${action_dim}'}
+        hidden_dims: [256]
+        activation: relu
+        inputs: [q_sa]
+        outputs: {embedding: q_cur}
+      joint:
+        _include: ../blocks/fusion/concat.yaml
+        inputs: [q_mem, q_cur]
+        outputs: [q_joint]
+  graph:
+    # Per member: the tuned critic's post-MLP over the joint embedding, then the tuned categorical head.
+    head:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: 1024   # 768 + 256
+      hidden_dims: [1024, 1024, 512, 256, 128, 64]
+      interlayer_norm: true
+      # ReLU like the trunk, and like the arm that won the Oct 7 2-seed wave: with the preset's ELU here the same heads lost
+      # to the tuned critic on all five confirmation seeds (tail 12059 vs 12624, AUC 6880 vs 7841) -- the one config
+      # difference between the two runs.
+      activation: relu
+      inputs: [q_joint]
+      outputs: {embedding: q_head_in}
+    q_head:
+      _include: ../blocks/value_heads/categorical.yaml
+      input_dim: 64
+      # The recurrent critic wants the tight support the earlier campaign measured: on the shipped
+      # config +-8 over 101 atoms cost ~15 min of start against +-4.4 over 121 (isolation runs of
+      # 2026-10-01). SAC-LSTM is tuned as its own case, so this support is not shared with the FF tasks.
+      num_atoms: 121
+      v_min: -4.4
+      v_max: 4.4
+      inputs: {emb: q_head_in}
+      outputs: {value: value}
+algo_cfg:
+  replay:
+    min_complete_slots: 8192      # the floor: two rounds hold the burn_in + seq_length + n_step = 5 span at T=4
+  policy_loss: sac
+  actor_q_reduction: min
+  gamma: 0.998
+  n_step: 1
+  # Counts WINDOWS: 2048 windows x seq_length 4 = 8192 transitions per gradient step.
+  batch_size: 2048
+  gradient_steps: 8
+  policy_delay: 1
+  max_grad_norm: 1.0
+  q_divergence_limit: 1000000.0
+  optimizer: {type: torch.optim.Adam, lr: 1.0e-3, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  target:
+    tau: 0.05
+    update_freq: 1
+    reduction: min
+    policy_source: live
+    action_noise: null
+  entropy:
+    enabled: true
+    tune: true
+    init_alpha: 0.001
+    target_entropy: null
+    n_step_correction: none
+    alpha_max: null
+    optimizer: {type: torch.optim.Adam, lr: 3.0e-4, fused: true, capturable: true}
+    lr_scheduler: null
+  recurrent:
+    seq_length: 4
+    burn_in: 0
+    state_init: zero
+    critic_state_init: zero
+    stride: 2
+  normalization:
+    obs: {enabled: true, clip: 5.0}
+    # PPO's constant for this task (see the FF config): return_std started the recurrent critic 15-45 min late.
+    reward: {enabled: true, mode: scalar, scale: 0.01}
+  num_updates: 13500   # rounds of T=4 x 4096 envs: ~110 min on one L40S; the cosine schedule lands here
+  amp: false
+  compile_mode: default
+  cuda_graph: true

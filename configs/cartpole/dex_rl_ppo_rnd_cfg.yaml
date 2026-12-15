@@ -1,0 +1,106 @@
+# Cartpole PPO + RND exploration (Random Network Distillation, arXiv 1810.12894).
+# Example of the algo_cfg.exploration block on a flat-obs task; launch via
+#   scripts/train.py --task <cartpole id> --config_path <this file>
+# The curiosity input is the policy obs key. exploration.weight and
+# update_proportion are starting points, not tuned values — see docs/design_record.md
+# ("Exploration (intrinsic reward)") for how to set them per task.
+algorithm: ppo
+rollout_horizon: 32
+save_interval: 25
+save_best_after: 50
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${obs_dim}
+      hidden_dims: [32, 32]
+      inputs: [obs]
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 32
+      action_dim: ${action_dim}
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs: {loc: loc, scale: scale, action: action, log_prob: log_prob, entropy: entropy}
+    value_head:
+      _include: ../blocks/value_heads/linear.yaml
+      input_dim: 32
+      inputs: {emb: emb}
+      outputs: {value: value}
+# Host mechanism only (one round = num_envs slots); the replay rules is algo_cfg.replay.
+buffer:
+  window_mode: default             # window modes require a window consumer
+  capacity_slots: ${num_envs}      # one round; a replay learner sets a multiple of num_envs
+  batch_slots: ${num_envs}         # slots consumed per update: one round
+  learner_read: zero_copy          # copy_out: multi-process hosts only
+algo_cfg:
+  normalization:
+    obs: {enabled: true, clip: 5.0}
+    reward: {enabled: true, mode: scalar, scale: 0.1}
+    value: {enabled: true, mode: running, clip: 5.0, update_from: values_and_returns}
+    advantage: {enabled: true, scope: rollout}
+  exploration:
+    type: dex_rl.algos.exploration.rnd.RND
+    weight: 0.5
+    obs_specs:
+      obs: {shape: ['${obs_dim}'], dtype: float32}
+    obs_clip: 5.0
+    # Burda-style: divide by the running std of the discounted intrinsic
+    # return; g_max: .inf disables the denominator floor (paper-exact).
+    reward_normalization: {enabled: true, mode: return_std, g_max: .inf, clip: null}
+    # Bernoulli keep-prob on predictor loss rows; the paper scales it
+    # ~32/num_envs so novelty doesn't decay faster than the policy learns.
+    # 0.25 assumes the 128-env launch; rescale if --num_envs changes.
+    update_proportion: 0.25
+    predictor_update: first_epoch
+    optimizer: {type: torch.optim.Adam, lr: 1.0e-4}
+    # Predictor deeper than the target (paper + Schwarke et al.): a larger
+    # predictor gives more consistent intrinsic-reward curves.
+    target_graph:
+      embed:
+        _include: ../blocks/heads/mlp.yaml
+        input_dim: ${obs_dim}
+        output_dim: 64
+        hidden_dims: [128]
+        inputs: {emb: obs}
+        outputs: {prediction: rnd_emb}
+    predictor_graph:
+      embed:
+        _include: ../blocks/heads/mlp.yaml
+        input_dim: ${obs_dim}
+        output_dim: 64
+        hidden_dims: [128, 128]
+        inputs: {emb: obs}
+        outputs: {prediction: rnd_emb}
+  amp: false
+  gamma: 0.99
+  lam: 0.95
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.0005
+  clip_eps: 0.2
+  value_coef: 2.0
+  entropy_coef: 0.0
+  minibatch_size: 16384
+  num_epochs: 8
+  lr_scheduler:
+    type: dex_rl.utils.lr_scheduler.AdaptiveLRScheduler
+    kl_threshold: 0.008
+    schedule_type: legacy
+    lr_min: 1.0e-6
+    lr_max: 1.0e-2
+  num_updates: 150
+  max_grad_norm: 1.0
+  clip_value: true
+  bounds_loss_coef: 0.0001
+  bound_loss_type: bound
+  seq_length: 4
+  shuffle_data: false
+  # replay rules and planner: PPO defaults (src/dex_rl/algos/ppo/algo.py REPLAY_DEFAULTS); set only what differs

@@ -1,0 +1,25 @@
+# The model basic_usage.py builds five ways, as a config file: an encoder and a head, each an
+# _include of the MLP preset with its sizes and wiring beside it, and the losses it trains on.
+graph:
+  enc:
+    _include: blocks/mlp.yaml
+    input_dim: 16
+    output_dim: 32
+    inputs: {x: obs}
+    outputs: {embedding: emb}
+  head:
+    _include: blocks/mlp.yaml
+    input_dim: 32
+    output_dim: 4
+    inputs: {x: emb}
+    outputs: {embedding: pred}
+    predict_outputs: {embedding: action}   # predict() writes the head's output here instead
+loss:
+  - type: torch.nn.MSELoss                 # any nn.Module loss, auto-wrapped
+    inputs: {input: pred, target: target}
+    outputs: [mse]
+    weight: 1.0
+  - type: EmbeddingL2Loss                  # registered in basic_usage.py
+    inputs: {emb: emb}
+    outputs: [emb_l2]
+    weight: 1.0e-4

@@ -1,0 +1,39 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+dist/
+build/
+.docs-build/
+.venv-docs/
+site/
+public/
+*.swp
+*.swo
+
+# IDE
+.idea/
+.vscode/
+*.code-workspace
+
+# Logs & artifacts
+logs/
+wandb/
+saving/
+
+# Generated GAE benchmark outputs (perf harness writes here)
+tests/bench/results/
+
+# OS
+.DS_Store
+
+# Dotfiles (user-specific)
+.bash_profile
+.bashrc
+.zshrc
+.zprofile
+.profile
+.gitconfig
+.gitmodules
+.ripgreprc
+.mcp.json

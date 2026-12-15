@@ -1,0 +1,10 @@
+type: MultiviewFusionBlock
+embed_dim: 128
+n_heads: 4
+n_blocks: 2
+output_dim: 64
+# attention / FFN dropout of the cross-attention blocks: 0.1 for the DAgger student, 0.0 for
+# on-policy training (the rollout and learner forwards must be the same function)
+dropout: 0.1
+inputs: ???
+outputs: ???

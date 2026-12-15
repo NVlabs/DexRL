@@ -1,0 +1,13 @@
+type: TactileFilmCNNEncoderBlock
+tactile_mode: pressure_binary
+num_fingers: ???
+embed_dim: ???
+per_finger_embed_dim: 32
+anchor_dim: 3
+anchor_fourier_bands: 4
+film_hidden_dim: 128
+binary_threshold: 0.00392156862745098  # 1/255: any non-zero byte of the sensor map counts as contact
+use_film: true
+aggregate: flatten
+inputs: ???
+outputs: ???

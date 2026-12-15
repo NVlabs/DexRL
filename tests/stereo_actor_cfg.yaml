@@ -1,0 +1,320 @@
+# Synthetic multiview PPO fixture: a recurrent actor over a shared image encoder,
+# a privileged critic, and a detached auxiliary prediction branch.
+algorithm: ppo
+rollout_horizon: 24
+buffer:
+  capacity_slots: ${num_envs}
+  batch_slots: ${num_envs}
+  learner_read: zero_copy
+  window_mode: default
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+critic_obs_dim: ???
+critic:
+  obs_specs:
+    critic_obs:
+      shape:
+      - ${critic_obs_dim}
+      dtype: float32
+  num_epochs: 5
+  minibatch_size: 24576
+  optimizer:
+    type: torch.optim.Adam
+    lr: 5.0e-05
+  lr_scheduler:
+    type: dex_rl.utils.lr_scheduler.LinearLRScheduler
+    lr_min: 1.0e-06
+  clip_value: true
+  normalize_input: true
+  shuffle_data: true
+  graph:
+    encoder:
+      _include: dexrl:blocks/encoders/lstm.yaml
+      input_dim: ${critic_obs_dim}
+      lstm_units: 2048
+      mlp_units:
+      - 1024
+      - 512
+      concat_input: true
+      concat_output: true
+      inputs:
+        x: critic_obs
+        dones: _dones
+      outputs:
+        embedding: priv_emb
+      predict_inputs:
+        x: critic_obs
+    value_head:
+      _include: dexrl:blocks/value_heads/linear.yaml
+      input_dim: 512
+      inputs:
+        emb: priv_emb
+      outputs:
+        value: value
+obs_groups:
+  obs:
+  - img_left
+  - img_right
+  - proprio
+  - fabric_states
+  - last_actions
+  - goal_pos
+  - goal_quat
+  - arm_speed_scale
+  states:
+  - critic
+policy:
+  requires_cameras: true
+  obs_specs:
+    img_left: ???
+    img_right: ???
+    proprio: ???
+    fabric_states: ???
+    last_actions: ???
+    goal_pos: ???
+    goal_quat: ???
+    arm_speed_scale: ???
+  graph:
+    stereo_resnet:
+      _include: dexrl:blocks/encoders/image_encoder.yaml
+      bn_running_stats: follow_freeze
+      freeze: true
+      inputs:
+      - img_left
+      - img_right
+      outputs:
+      - left_tokens
+      - right_tokens
+    stereo_fusion:
+      _include: dexrl:blocks/fusion/multiview_fusion.yaml
+      dropout: 0.0
+      inputs:
+      - left_tokens
+      - right_tokens
+      outputs:
+        embedding: stereo_emb
+    concat_state:
+      _include: dexrl:blocks/fusion/concat.yaml
+      inputs:
+      - proprio
+      - fabric_states
+      - last_actions
+      - goal_pos
+      - goal_quat
+      - arm_speed_scale
+      outputs:
+      - state_obs_flat
+    concat:
+      _include: dexrl:blocks/fusion/concat.yaml
+      inputs:
+      - state_obs_flat
+      - stereo_emb
+      outputs:
+      - obs_concat
+    encoder:
+      _include: dexrl:blocks/encoders/lstm.yaml
+      input_dim: 240
+      lstm_units: 1024
+      mlp_units:
+      - 512
+      - 512
+      concat_input: true
+      concat_output: true
+      inputs:
+        x: obs_concat
+        dones: _dones
+      outputs:
+        embedding: emb
+      predict_inputs:
+        x: obs_concat
+    concat_emb_obs:
+      _include: dexrl:blocks/fusion/concat.yaml
+      detach_inputs:
+      - emb
+      inputs:
+      - emb
+      - state_obs_flat
+      - stereo_emb
+      outputs:
+      - emb_with_obs
+    action_head:
+      _include: dexrl:blocks/action_heads/gaussian.yaml
+      input_dim: 512
+      action_dim: ${action_dim}
+      sigma_mode: free
+      log_std_bounds:
+      - -3.0
+      - 1.0
+      inputs:
+        emb: emb
+        action: action
+      outputs:
+        loc: loc
+        scale: scale
+        log_prob: log_prob
+        entropy: entropy
+      predict_inputs:
+        emb: emb
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        log_prob: log_prob
+        entropy: entropy
+    value_head:
+      _include: dexrl:blocks/value_heads/linear.yaml
+      input_dim: 512
+      inputs:
+        emb: emb
+      outputs:
+        value: value
+    aux_head:
+      _include: dexrl:blocks/heads/mlp.yaml
+      input_dim: 752
+      output_dim: 3
+      inputs:
+        emb: emb_with_obs
+      outputs:
+        prediction: pred_object_pos
+algo_cfg:
+  num_updates: 30000
+  amp: false
+  gamma: 0.99
+  lam: 0.95
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.0001
+  clip_eps: 0.2
+  value_coef: 2.0
+  entropy_coef: 0.0002
+  minibatch_size: 24576
+  num_epochs: 5
+  lr_scheduler:
+    type: dex_rl.utils.lr_scheduler.LinearLRScheduler
+    num_updates: 30000
+    lr_min: 1.0e-06
+  max_grad_norm: 1.0
+  normalization:
+    obs:
+      enabled: true
+      clip: 5.0
+      ignore_keys:
+      - img_left
+      - img_right
+    reward:
+      enabled: true
+      mode: scalar
+      scale: 0.01
+    value:
+      enabled: true
+      mode: running
+      clip: 5.0
+      update_from: values_and_returns
+    advantage:
+      enabled: true
+      scope: rollout
+      cross_rank: true
+  exploration:
+    type: dex_rl.algos.exploration.rnd.RND
+    weight: 1.0
+    output_key: rnd_emb
+    obs_clip: 5.0
+    reward_normalization:
+      enabled: true
+      mode: return_std
+      g_max: .inf
+      clip: null
+    update_proportion: 1.0
+    predictor_update: every_epoch
+    optimizer:
+      type: torch.optim.Adam
+      lr: 0.0001
+    target_graph:
+      concat:
+        type: ConcatBlock
+        concat_dim: -1
+        detach_inputs: []
+        inputs:
+        - curiosity
+        outputs:
+        - rnd_in
+      embed:
+        type: MLPHeadBlock
+        input_dim: ${exploration_obs_dim}
+        output_dim: 128
+        hidden_dims:
+        - 256
+        activation: elu
+        inputs:
+          emb: rnd_in
+        outputs:
+          prediction: rnd_emb
+    predictor_graph:
+      concat:
+        type: ConcatBlock
+        concat_dim: -1
+        detach_inputs: []
+        inputs:
+        - curiosity
+        outputs:
+        - rnd_in
+      embed:
+        type: MLPHeadBlock
+        input_dim: ${exploration_obs_dim}
+        output_dim: 128
+        hidden_dims:
+        - 256
+        - 256
+        activation: elu
+        inputs:
+          emb: rnd_in
+        outputs:
+          prediction: rnd_emb
+    obs_specs:
+      curiosity:
+        shape:
+        - 51
+        dtype: float32
+  clip_value: true
+  bounds_loss_coef: 0.0
+  bound_loss_type: bound
+  seq_length: 24
+  shuffle_data: true
+  vision_obs_keys:
+  - img_left
+  - img_right
+  aux_specs:
+  - prediction_key: pred_object_pos
+    target_key: aux_object_pos
+    loss_type: l2
+    loss_coef: 50.0
+    normalize: true
+embedding:
+  augmentation:
+    color:
+      enabled: true
+      aug_prob: 1.0
+      saturation_range:
+      - 0.5
+      - 1.5
+      contrast_range:
+      - 0.5
+      - 1.5
+      brightness_range:
+      - 0.85
+      - 1.5
+      hue_range:
+      - -0.99
+      - 0.99
+    motion_blur:
+      enabled: true
+      aug_prob: 0.1
+      kernel_sizes:
+      - 9
+      - 11
+      - 13
+      - 15
+      - 17
+    background:
+      enabled: false

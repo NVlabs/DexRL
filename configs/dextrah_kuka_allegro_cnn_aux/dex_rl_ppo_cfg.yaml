@@ -1,0 +1,121 @@
+algorithm: ppo
+rollout_horizon: 16
+save_interval: 200
+save_best_after: 100
+clip_actions: 1.0
+action_dim: ???
+critic_obs_dim: ???
+# yaml-level constants — pass through to OmegaConf root for ${name} use.
+proprio_dim: 159
+cnn_out_dim: 32
+policy:
+  requires_cameras: true
+  obs_specs:
+    depth: ???
+    proprio: ???
+  graph:
+    cnn:
+      _include: ../blocks/encoders/mono_cnn.yaml
+      in_channels: 1
+      input_height: 120
+      input_width: 160
+      output_dim: ${cnn_out_dim}
+      inputs: {x: depth}
+      predict_inputs: {x: depth}
+      outputs: {embedding: depth_emb}
+      predict_outputs: {embedding: depth_emb}
+    concat:
+      _include: ../blocks/fusion/concat.yaml
+      concat_dim: -1
+      inputs: [depth_emb, proprio]
+      predict_inputs: [depth_emb, proprio]
+      outputs: [obs]
+      predict_outputs: [obs]
+    encoder:
+      _include: ../blocks/encoders/lstm.yaml
+      input_dim: ${eval:'${cnn_out_dim} + ${proprio_dim}'}
+      lstm_units: 1024
+      lstm_layers: 2
+      mlp_units: [512, 512, 256]
+      inputs: {x: obs, dones: _dones}
+      predict_inputs: {x: obs}
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 256
+      action_dim: ${action_dim}
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs: {loc: loc, scale: scale, action: action, log_prob: log_prob, entropy: entropy}
+    value_head:
+      _include: ../blocks/value_heads/linear.yaml
+      input_dim: 256
+      inputs: {emb: emb}
+      outputs: {value: value}
+# Host mechanism only (one round = num_envs slots); the replay rules is algo_cfg.replay.
+buffer:
+  window_mode: default             # window modes require a window consumer
+  capacity_slots: ${num_envs}      # one round; a replay learner sets a multiple of num_envs
+  batch_slots: ${num_envs}         # slots consumed per update: one round
+  learner_read: zero_copy          # copy_out: multi-process hosts only
+algo_cfg:
+  num_updates: 10000
+  normalization:
+    obs: {enabled: true, clip: 5.0, ignore_keys: [depth]}
+    reward: {enabled: true, mode: scalar, scale: 0.01}
+    value: {enabled: true, mode: running, clip: 5.0, update_from: values_and_returns}
+    advantage: {enabled: true, scope: rollout}
+  amp: false
+  gamma: 0.998
+  lam: 0.95
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.0001
+  clip_eps: 0.2
+  value_coef: 2.0
+  entropy_coef: 0.0
+  minibatch_size: 16384
+  num_epochs: 4
+  lr_scheduler:
+    type: dex_rl.utils.lr_scheduler.AdaptiveLRScheduler
+    kl_threshold: 0.016
+    schedule_type: standard
+    lr_min: 1.0e-6
+    lr_max: 1.0e-2
+  max_grad_norm: 1.0
+  clip_value: true
+  bounds_loss_coef: 0.0001
+  bound_loss_type: bound
+  seq_length: 16
+  shuffle_data: false
+  # replay rules and planner: PPO defaults (src/dex_rl/algos/ppo/algo.py REPLAY_DEFAULTS); set only what differs
+critic:
+  obs_specs:
+    critic_obs: {shape: ['${critic_obs_dim}'], dtype: float32}
+  num_epochs: 4
+  minibatch_size: 16384
+  optimizer:
+    type: torch.optim.Adam
+    lr: 5.0e-05
+  lr_scheduler: null
+  clip_value: true
+  normalize_input: true
+  shuffle_data: false
+  graph:
+    encoder:
+      _include: ../blocks/encoders/lstm.yaml
+      inputs: {x: critic_obs, dones: _dones}
+      predict_inputs: {x: critic_obs}
+      outputs: {embedding: priv_emb}
+      input_dim: ${critic_obs_dim}
+      lstm_units: 2048
+      mlp_units: [1024, 512]
+      before_mlp: false
+      concat_input: true
+      concat_output: true
+    value_head:
+      _include: ../blocks/value_heads/linear.yaml
+      inputs: {emb: priv_emb}
+      input_dim: ${eval:'${critic_obs_dim} + 2048'}
+      outputs: {value: value}

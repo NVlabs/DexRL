@@ -1,0 +1,11 @@
+DexRL third-party notices
+
+The HSV conversion helpers in src/dex_rl/utils/image_augmentation.py are
+adapted from torchvision.
+
+Copyright (c) Soumith Chintala 2016,
+All rights reserved.
+
+The BSD 3-Clause License for these portions is reproduced in
+licenses/torchvision/LICENSE. Source references and NVIDIA modifications
+are identified in THIRD_PARTY.md.

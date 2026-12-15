@@ -1,0 +1,6 @@
+# Collector-filled trailing rows; all other settings inherit the default.
+# See docs/replay_windows.md for coverage, storage and performance limits.
+_include: dex_rl_sac_cfg.yaml
+buffer:
+  _include: buffer_sac.yaml
+  window_mode: trailing

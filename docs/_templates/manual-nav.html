@@ -1,0 +1,7 @@
+<nav class="bd-links bd-docs-nav" aria-label="DexRL manual">
+  <div class="bd-toc-item navbar-nav active">
+    {{ generate_toctree_html(startdepth=0, kind="sidebar", maxdepth=theme_max_navbar_depth|int,
+         collapse=theme_collapse_navbar|tobool, includehidden=True, titles_only=True,
+         show_nav_level=theme_show_navbar_depth|int) }}
+  </div>
+</nav>

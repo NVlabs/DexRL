@@ -1,0 +1,119 @@
+# SAC on the OpenAI-FF shadow hand with a DISTRIBUTIONAL (C51) critic.
+#
+# TUNED Oct 2026 (wall-clock study): CARBS over the shared ant + FF
+# space, a 5-seed confirmation and ring arms on one L40S at 4096 envs with the
+# recorded, compiled gradient step. At the 90-minute budget: 12254 reward (2 seeds; 12106 mean over
+# 5 seeds with a 1M ring) vs PPO 10304 and the previous config 12451 under the same execution; PPO's
+# level is reached in 11 min (PPO itself: 38 min). Shared with ant: batch 4096, 4 gradient steps,
+# actor 1.5e-4 / critic 1.5e-3, tau 0.1, support +-6 (101 atoms), init_alpha 0.01, n_step 5. The 3M ring
+# buys +1.2% level / +2.8% AUC over 1M for 1.9 GiB; 10M adds nothing more. Supports <= +-4.8 collapse.
+algorithm: sac
+rollout_horizon: 1
+
+# 732 rounds of 4096 envs x T=1 = 2,998,272 slots = 2,998,272 transitions (the 3M ring).
+buffer:
+  _include: buffer_sac.yaml
+save_interval: 200
+save_best_after: 100
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+critic_obs_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${obs_dim}
+      hidden_dims: [400, 400, 200, 100]
+      inputs: [obs]
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 100
+      action_dim: ${action_dim}
+      sigma_mode: predicted_diagonal
+      log_std_bounds: [-5.0, 2.0]
+      squash: tanh
+      action_bounds: ???
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        mode: mode
+        log_prob: log_prob
+        entropy: entropy
+q_critic:
+  num_critics: 2
+  normalize_input: true
+  optimizer: {type: torch.optim.Adam, lr: 1.5e-3, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  obs_specs:
+    # The privileged slice, as the PPO critic reads.
+    critic_obs: {shape: ['${critic_obs_dim}'], dtype: float32}
+  graph:
+    concat:
+      _include: ../blocks/fusion/concat.yaml
+      inputs: [critic_obs, action]
+      outputs: [q_input]
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${eval:'${critic_obs_dim} + ${action_dim}'}
+      hidden_dims: [512, 512, 256, 128]
+      inputs: [q_input]
+      outputs: {embedding: q_emb}
+    q_head:
+      _include: ../blocks/value_heads/categorical.yaml
+      input_dim: 128
+      num_atoms: 101
+      v_min: -6.0
+      v_max: 6.0
+      inputs: {emb: q_emb}
+      outputs: {value: value}
+algo_cfg:
+  replay:
+    min_complete_slots: 24576     # the floor: six rounds hold the n_step + 1 = 6 span at T=1
+  policy_loss: sac
+  actor_q_reduction: min
+  gamma: 0.998
+  n_step: 5
+  batch_size: 4096
+  gradient_steps: 4
+  policy_delay: 1
+  max_grad_norm: 1.0
+  q_divergence_limit: 1000000.0
+  optimizer: {type: torch.optim.Adam, lr: 1.5e-4, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  target:
+    tau: 0.1
+    update_freq: 1
+    reduction: min
+    policy_source: live
+    action_noise: null
+  entropy:
+    enabled: true
+    tune: true
+    init_alpha: 0.01
+    target_entropy: null
+    n_step_correction: none
+    alpha_max: null
+    optimizer: {type: torch.optim.Adam, lr: 3.0e-4, fused: true, capturable: true}
+    lr_scheduler: null
+  normalization:
+    obs: {enabled: true, clip: 5.0}
+    # PPO's constant for this task. Measured 2026-10-01 against return_std at the same knobs: 12.3k vs 8.9k
+    # at 90 min with twice the AUC -- the task's return scale grows 10-100x over training and a running
+    # divisor keeps shrinking the categorical critic's targets; a fixed scale is stationary.
+    reward: {enabled: true, mode: scalar, scale: 0.01}
+  num_updates: 56000   # rounds of T=1 x 4096 envs: ~90 min on one L40S; the cosine schedule lands here
+  amp: false
+  compile_mode: default
+  cuda_graph: true

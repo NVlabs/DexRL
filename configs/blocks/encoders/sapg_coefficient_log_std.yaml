@@ -1,0 +1,6 @@
+type: SapgCoefficientLogStdBlock
+num_blocks: ???
+action_dim: ???
+log_std_init: 0.0
+inputs: ???
+outputs: ???

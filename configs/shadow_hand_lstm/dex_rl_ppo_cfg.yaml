@@ -1,0 +1,98 @@
+algorithm: ppo
+rollout_horizon: 16
+save_interval: 200
+save_best_after: 100
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+critic_obs_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/lstm.yaml
+      input_dim: ${obs_dim}
+      lstm_units: 1024
+      mlp_units: [512]
+      activation: relu
+      inputs: {x: obs, dones: _dones}
+      predict_inputs: {x: obs}
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 512
+      action_dim: ${action_dim}
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs: {loc: loc, scale: scale, action: action, log_prob: log_prob, entropy: entropy}
+    value_head:
+      _include: ../blocks/value_heads/linear.yaml
+      input_dim: 512
+      inputs: {emb: emb}
+      outputs: {value: value}
+# Host mechanism only (one round = num_envs slots); the replay rules is algo_cfg.replay.
+buffer:
+  window_mode: default             # window modes require a window consumer
+  capacity_slots: ${num_envs}      # one round; a replay learner sets a multiple of num_envs
+  batch_slots: ${num_envs}         # slots consumed per update: one round
+  learner_read: zero_copy          # copy_out: multi-process hosts only
+algo_cfg:
+  num_updates: 10000
+  normalization:
+    obs: {enabled: true, clip: 5.0}
+    reward: {enabled: true, mode: scalar, scale: 0.01}
+    value: {enabled: true, mode: running, clip: 5.0, update_from: values_and_returns}
+    advantage: {enabled: true, scope: rollout}
+  amp: false
+  gamma: 0.998
+  lam: 0.95
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.0001
+  clip_eps: 0.2
+  value_coef: 2.0
+  entropy_coef: 0.0
+  minibatch_size: 16384
+  num_epochs: 4
+  lr_scheduler:
+    type: dex_rl.utils.lr_scheduler.AdaptiveLRScheduler
+    kl_threshold: 0.016
+    schedule_type: standard
+    lr_min: 1.0e-6
+    lr_max: 1.0e-2
+  max_grad_norm: 1.0
+  clip_value: true
+  bounds_loss_coef: 0.0001
+  bound_loss_type: bound
+  seq_length: 4
+  shuffle_data: false
+  # replay rules and planner: PPO defaults (src/dex_rl/algos/ppo/algo.py REPLAY_DEFAULTS); set only what differs
+critic:
+  obs_specs:
+    critic_obs: {shape: ['${critic_obs_dim}'], dtype: float32}
+  num_epochs: 4
+  minibatch_size: 32768
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.0001
+  lr_scheduler: null
+  clip_value: true
+  normalize_input: true
+  shuffle_data: false
+  graph:
+    encoder:
+      _include: ../blocks/encoders/lstm.yaml
+      inputs: {x: critic_obs, dones: _dones}
+      predict_inputs: {x: critic_obs}
+      outputs: {embedding: priv_emb}
+      input_dim: ${critic_obs_dim}
+      lstm_units: 1024
+      mlp_units: [512]
+      activation: relu
+    value_head:
+      _include: ../blocks/value_heads/linear.yaml
+      inputs: {emb: priv_emb}
+      input_dim: 512
+      outputs: {value: value}

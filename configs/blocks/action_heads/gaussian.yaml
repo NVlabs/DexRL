@@ -1,0 +1,67 @@
+type: GaussianActionHeadBlock
+input_dim: ???
+action_dim: ???
+# Number of consecutive control-step actions predicted by one policy inference.
+action_chunk_size: 1
+log_std_init: 0.0
+# Subsumed by squash=tanh (a removal candidate); keep "none". Must be "none" when
+# squash != none — squashing already maps the mean (no double-squash).
+mean_activation: none
+# Mean-layer initialization: `default` keeps PyTorch's Linear parameters; `zero`
+# zeros both weights and bias so the initial action mean is zero for every input.
+mean_init: default
+# sigma_mode selects how the std is produced:
+#   free               learnable state-independent log_std vector (init log_std_init)
+#   fixed              constant, non-learnable; set fixed_sigma (scalar or length-action_dim list)
+#   predicted_diagonal sigma_layer predicts per-dim log_std from emb
+#   predicted_full     sigma_layer predicts a Cholesky L; full covariance LLᵀ (MultivariateNormal)
+sigma_mode: free
+# Admits only null: per-block sigma tables are not in this release.
+num_sigma_blocks: null
+# Required only for sigma_mode=fixed (positive scalar or length-action_dim list).
+fixed_sigma: null
+# [min, max] bound on log-σ for the predicted modes and, when finite, the free
+# vector; fixed ignores it. Neutral by default (no bound); set a finite range (e.g.
+# [-5, 2]) as a stability guard against late-training σ divergence — see the
+# predicted-mode example configs. A finite-bounded free vector is always held by the
+# smooth tanh rescale below (a clamp on a state-independent σ is one-way), with
+# log_std_init inverted through it; log_std_init must then lie strictly inside.
+# Free sigma rejects one-sided bounds; use two finite endpoints or [-.inf, .inf].
+log_std_bounds: [-.inf, .inf]
+# How predicted log-σ is held inside log_std_bounds (predicted modes only; free
+# always uses the tanh rescale under finite bounds):
+#   clamp  hard clip — the default, and what SB3 does
+#   tanh   smooth rescale onto the range, as in CleanRL / the original SAC
+# A clamp has exactly zero gradient once saturated, so a σ pinned to a bound
+# cannot recover; tanh saturates smoothly. tanh needs finite bounds, and
+# log_std_init is inverted through it so it still means "start at exp(init)".
+log_std_mode: clamp
+# squash bounds the action for off-policy actors (diagonal sigma modes only):
+#   none       plain unbounded Normal (default; unchanged behaviour)
+#   tanh       tanh-squashed Gaussian into action_bounds (SAC/MPO) — TanhGaussian
+#   truncated  Gaussian renormalized onto action_bounds — TruncatedGaussian
+# A squashed head must also wire `mode: <key>` in outputs (the deterministic action).
+squash: none
+# [low, high] action bounds used when squash != none (ignored by none). Each of
+# low/high is a scalar or a length-action_dim list for per-dim bounds.
+action_bounds: [-1.0, 1.0]
+# squash=truncated only (DrQ-v2): tanh the mean into action_bounds before truncating,
+# so the deterministic action is tanh(loc) (like TD3) instead of clamp(loc). Rejected
+# for tanh (already tanh's the mean) / none (unbounded).
+tanh_loc: false
+# squash=truncated only (DrQ-v2 stddev_clip): bound how far a draw may sit from the
+# mean, on top of the truncation that keeps it inside action_bounds. Sampling only —
+# log_prob stays the unclipped truncated density, as in DrQ-v2 — so it is rejected
+# for squash modes whose log_prob feeds a loss. null = no clip.
+noise_clip: null
+# squash=truncated only: how a draw is kept inside action_bounds.
+#   icdf   inverse-CDF draw of the Gaussian renormalized onto the box (default); no draw
+#          lands on a bound.
+#   clamp  mean + noise (noise_clip first), hard-clamped onto the box with a straight-through
+#          gradient, so mass piles up on the bounds. log_prob / entropy stay the pre-clamp
+#          Gaussian's: sampling-only, rejected where the density feeds a loss (SAC, PPO,
+#          DAgger). Needs a box wider than 2 * CLAMP_MARGIN (dex_rl.utils.distributions).
+sampling_mode: icdf
+# predicted_full emits `scale_tril` instead of `scale` — wire outputs {scale_tril: <key>} accordingly.
+inputs: ???
+outputs: ???

@@ -1,0 +1,200 @@
+# Logical windows: loss anchors link across slots, so the ring behaves like the per-step
+# buffer this operating point was measured on (develop parity).
+# Logical mode extends eligibility as contiguous context arrives.
+# Reward figures below are historical, not validation of this slot layout.
+#
+# SAC on the OpenAI-LSTM shadow hand: RECURRENT ACTOR, FEED-FORWARD CRITIC.
+#
+# The critic here is PRIVILEGED — it reads `critic_obs`, the 187-dim true state
+# the actor is inferring from its 42-dim slice. It therefore has nothing to
+# remember, and making it recurrent asks it to fit Q over a *learned* state
+# instead: strictly harder, for information it is already given.
+#
+# That is the one structural difference between our critic and PPO's that
+# recurrence alone does not explain. PPO's asymmetric critic is
+# `critic_obs -> LSTM(1024) -> MLP[512] -> linear` and fits V(h) over the same
+# learned h; it works. Ours shares that prefix and then has to fit Q(h, a),
+# which is what failed until this critic replaced the recurrent one. The
+# recurrent critic has since been re-derived end to end and tuned past this
+# family on reward (../shadow_hand_lstm/), but at ~3x the wall clock —
+# this file is the SPEED option.
+#
+# The actor graph is unchanged from ../shadow_hand_lstm/. The critic graph is
+# taken verbatim from ../shadow_hand_ff/, the graph that scores 12098 +/- 217
+# (SAC) / 11620 +/- 127 (TD3) on THIS SAME ENVIRONMENT with a feed-forward actor — both gym ids
+# register `ShadowHandOpenAIEnvCfg`, 42-dim obs and 187-dim state.
+#
+# Measured on a CPU reach task whose target is revealed only on the first step,
+# so the actor must remember (memoryless floor -4.79, achievable ~-0.4, PPO+LSTM
+# -0.38), seq {2, 8, 16}, 3 seeds:
+#
+#     recurrent critic      -3.56 / -16.83 / -14.26
+#     ff critic, blind      -4.42 /  -4.54 /  -4.32   (stable, but memoryless)
+#     ff critic, privileged -0.29 /  -0.29 /  -0.28   (solves it, flat in seq)
+#
+# Constants below are the exact values the confirming runs used (inherited
+# from the feed-forward winners, not re-derived for this pairing) — an earlier
+# revision of this file kept older values than the measured runs, so the
+# header quoted a number the file could not reproduce. Confirmed at full
+# budget twice: 10423 +/- 162 (SAC) / 10421 +/- 152 (TD3) in 2.8/3.1h, and
+# re-verified at 10470 +/- 270 / 10512 +/- 150 on the current code — +23% over
+# PPO-LSTM's final at ~1.5x its hours, where ../shadow_hand_lstm/ costs
+# 7.98-9.47h for its extra reward.
+algorithm: sac
+rollout_horizon: 16   # as measured; logical windows link slots for burn_in + seq_length + n_step
+
+# 524,288 slots = 128 rounds of 4096 envs, x T=16; 8,388,608 main transitions (trailing context excluded).
+buffer:
+  _include: buffer_sac.yaml
+save_interval: 200
+save_best_after: 100
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+critic_obs_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/lstm.yaml
+      input_dim: ${obs_dim}
+      lstm_units: 1024
+      mlp_units: [512]
+      activation: relu
+      inputs: {x: obs, dones: _dones}
+      predict_inputs: {x: obs}
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 512
+      action_dim: ${action_dim}
+      sigma_mode: predicted_diagonal
+      log_std_bounds: [-5.0, 2.0]
+      squash: tanh
+      action_bounds: ???
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        mode: mode
+        log_prob: log_prob
+        entropy: entropy
+q_critic:
+  num_critics: 2
+  normalize_input: true
+  optimizer: {type: torch.optim.Adam, lr: 0.000377}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    T_max: 5000
+    eta_min: 3.0e-5
+  obs_specs:
+    # The privileged slice, as the PPO critic reads. Unlike a symmetric critic
+    # this costs its own storage in the replay ring.
+    critic_obs: {shape: ['${critic_obs_dim}'], dtype: float32}
+  graph:
+    concat:
+      _include: ../blocks/fusion/concat.yaml
+      inputs: [critic_obs, action]
+      outputs: [q_input]
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${eval:'${critic_obs_dim} + ${action_dim}'}
+      hidden_dims: [512, 512, 256, 128]
+      inputs: [q_input]
+      outputs: {embedding: q_emb}
+    q_head:
+      _include: ../blocks/value_heads/categorical.yaml
+      input_dim: 128
+      # 251 atoms over ±50. The atom count is FastTD3's for Isaac tasks; the
+      # width gives a bin of 0.4 against a healthy q_mean of 7-11 on this task,
+      # which is the same resolution-to-value ratio the C51 paper works at.
+      #
+      # The WIDTH is the swept quantity and this is only its centre — too narrow
+      # clips every target past the edge and biases the value low, too wide
+      # spends resolution on returns the task never reaches. Both show up in the
+      # `support_saturation` diagnostic. num_atoms is held across the sweep so
+      # span is not confounded with resolution.
+      #
+      # Symmetric only because the width is unmeasured: this task's reward is
+      # dominated by positive success bonuses, so an asymmetric box is worth
+      # trying once the width is known.
+      num_atoms: 101
+      v_min: -5.3299442401577295
+      v_max: 5.3299442401577295
+      inputs: {emb: q_emb}
+      outputs: {value: value}
+algo_cfg:
+  replay:                          # sampling / retention / flow_control: OffPolicy defaults (src/dex_rl/algos/off_policy/algo.py REPLAY_DEFAULTS)
+    min_complete_slots: 16384     # complete slots before the first draw = 262144 transitions / T=16
+  policy_loss: sac
+  actor_q_reduction: min
+  gamma: 0.998
+  n_step: 3
+  batch_size: 2048
+  gradient_steps: 16
+  # A recurrent sample spans burn_in + seq_length + n_step = 19 rows per env, so
+  # the ring must hold 19 * num_envs before the first gradient step — 77,824 at
+  # 4096 envs. This clears that and stays a whole number of windows.
+  policy_delay: 1
+  max_grad_norm: 1.0
+  # Inert against a categorical critic — |Q| <= v_max by construction, so this
+  # can never fire. Kept only so the field does not silently disappear from the
+  # resolved-config snapshot. Watch `Loss/support_saturation` instead.
+  q_divergence_limit: 1000000.0
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.000391
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    T_max: 5000
+    eta_min: 3.0e-5
+  target:
+    tau: 0.0368
+    update_freq: 1
+    reduction: min
+    policy_source: live
+    action_noise: null
+  entropy:
+    enabled: true
+    tune: true
+    # Calibrated on the feed-forward variant, which shares the action dimension
+    # and the discount this scales with: 48.0 at 0.005 against 41.7 at 0.01 and
+    # 16.6 at 0.001, an inverted U bracketed on both sides. The encoder does not
+    # enter that argument.
+    init_alpha: 0.00413
+    target_entropy: null
+    n_step_correction: none
+    alpha_max: null
+    optimizer: {type: torch.optim.Adam, lr: 0.0003}
+    # Constant by default. Declared so a sweep can set it — the
+    # actor and the critics each take one and the temperature did not.
+    lr_scheduler: null
+  recurrent:
+    seq_length: 16
+    burn_in: 16
+    state_init: stored
+    # The critics never act, so nothing is ever snapshotted for them and they
+    # zero-start every window; `stored` opts them into the actor's snapshot path
+    # at the cost of one extra forward per rollout step. Declared rather than
+    # left to its default so a sweep can set it — an override resolves against
+    # the base config and raises on a key that is not already there.
+    critic_state_init: zero
+    # Spacing of window starts. Equal to seq_length the windows TILE, and each
+    # transition is scored at exactly one within-window position; smaller they
+    # overlap, as R2D2's adjacent sequences do. Must divide seq_length. Declared
+    # rather than left to its default so a sweep can set it — an override
+    # resolves against the base config and raises on a key that is not there.
+    #
+    # Not free under `state_init: stored`: snapshots sit at window starts, so the
+    # state ring grows by seq_length/stride. Under `zero` no snapshots exist at
+    # all and overlap costs nothing but the sampling.
+    stride: 8
+  normalization:
+    obs: {enabled: true, clip: 5.0}
+    reward: {enabled: true, mode: scalar, scale: 0.01}
+  num_updates: 5000
+  amp: false

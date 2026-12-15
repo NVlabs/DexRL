@@ -1,0 +1,121 @@
+# SAC on ant (Isaac-Ant-Direct, Isaac Lab 3) with a distributional (C51) critic.
+#
+# TUNED Oct 2026 (wall-clock study): CARBS over the shared ant + FF
+# space, then a 5-seed confirmation on one L40S at 4096 envs with the recorded,
+# compiled gradient step. At the 10-minute budget: 10280 mean reward [10073-10873] vs PPO 7505 and the
+# previous config 8493 under the same execution; PPO's level is reached in 1.8 min. Shared with the FF
+# hand: batch 4096, 4 gradient steps, actor 1.5e-4 / critic 1.5e-3, tau 0.1, support +-6 (101 atoms),
+# init_alpha 0.01, n_step 5. Ant-specific: horizon 2 and return_std reward scaling (g_max = v_max).
+# The 1M ring matched a 10M ring here (alpha 0.01 and n_step 5 carry the gain, not the ring).
+algorithm: sac
+rollout_horizon: 2
+
+# 122 rounds of 4096 envs x T=2 = 499,712 slots = 999,424 transitions (the 1M ring).
+buffer:
+  _include: buffer_sac.yaml
+save_interval: 100
+save_best_after: 200
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${obs_dim}
+      hidden_dims: [512, 256, 128]
+      inputs: [obs]
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 128
+      action_dim: ${action_dim}
+      sigma_mode: predicted_diagonal
+      log_std_bounds: [-5.0, 2.0]
+      squash: tanh
+      action_bounds: ???
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        mode: mode
+        log_prob: log_prob
+        entropy: entropy
+q_critic:
+  num_critics: 2
+  normalize_input: true
+  # fused + capturable: what the recorded gradient step (cuda_graph) requires of every optimizer.
+  optimizer: {type: torch.optim.Adam, lr: 1.5e-3, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    concat:
+      _include: ../blocks/fusion/concat.yaml
+      inputs: [obs, action]
+      outputs: [q_input]
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${eval:'${obs_dim} + ${action_dim}'}
+      hidden_dims: [512, 256, 128]
+      inputs: [q_input]
+      outputs: {embedding: q_emb}
+    q_head:
+      _include: ../blocks/value_heads/categorical.yaml
+      input_dim: 128
+      # One support for SAC on every task: rewards are return_std-normalized with
+      # g_max = v_max, so the normalized return never leaves [-v_max, v_max].
+      num_atoms: 101
+      v_min: -6.0
+      v_max: 6.0
+      inputs: {emb: q_emb}
+      outputs: {value: value}
+algo_cfg:
+  replay:                          # sampling / retention / flow_control: OffPolicy defaults
+    min_complete_slots: 12288     # the floor: three rounds hold the n_step + 1 = 6 span at T=2
+  policy_loss: sac
+  actor_q_reduction: min
+  gamma: 0.99
+  n_step: 5
+  batch_size: 4096
+  gradient_steps: 4
+  policy_delay: 1
+  max_grad_norm: 1.0
+  # Inert against a categorical critic (|Q| <= v_max by construction); kept so the
+  # field stays in the resolved-config snapshot. Watch Loss/support_saturation.
+  q_divergence_limit: 1000000.0
+  optimizer: {type: torch.optim.Adam, lr: 1.5e-4, fused: true, capturable: true}
+  # Cosine to eta_min over num_updates (T_max fills from algo_cfg.num_updates).
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  target:
+    tau: 0.1
+    update_freq: 1
+    reduction: min
+    policy_source: live
+    action_noise: null
+  entropy:
+    enabled: true
+    tune: true
+    init_alpha: 0.01
+    target_entropy: null
+    n_step_correction: none
+    alpha_max: null
+    optimizer: {type: torch.optim.Adam, lr: 3.0e-4, fused: true, capturable: true}
+    lr_scheduler: null
+  normalization:
+    obs: {enabled: true, clip: 10.0}
+    # Running std of the per-env discounted return; g_max = the support's v_max.
+    reward: {enabled: true, mode: return_std, g_max: 6.0}
+  num_updates: 10000   # rounds of T=2 x 4096 envs: ~10 min on one L40S; the cosine schedule lands here
+  amp: false
+  compile_mode: default
+  cuda_graph: true

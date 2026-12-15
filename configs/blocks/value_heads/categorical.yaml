@@ -1,0 +1,14 @@
+type: CategoricalValueHeadBlock
+input_dim: ???
+# Resolution of the return distribution. 101 is FastSAC / FlashSAC; FastTD3
+# uses 251 on Isaac tasks. It trades off against the support width — the bin
+# width is (v_max - v_min) / (num_atoms - 1).
+num_atoms: 101
+# The support must cover the returns the task actually produces: too narrow
+# clips the target and biases it low, too wide wastes resolution. Both show up
+# in the `support_saturation` diagnostic. No universal default exists — it is a
+# property of the reward scale and the discount.
+v_min: ???
+v_max: ???
+inputs: ???
+outputs: ???

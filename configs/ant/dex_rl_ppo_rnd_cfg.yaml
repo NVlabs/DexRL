@@ -1,0 +1,104 @@
+# Ant PPO + RND exploration. Identical to dex_rl_ppo_cfg.yaml plus the
+# exploration block; launch via --config_path. The exploration settings are
+# MEASURED, not defaults: with the predictor trained inside PPO's minibatch
+# loop, a predictor_update x weight rescan (weights 0.05-100) put this cell — every_epoch, weight 10,
+# normalization ON, no loss masking — at 13120 +/- 620 vs plain PPO's
+# 11955 +/- 310 at 32.8M steps (+1165 +/- 441 paired, 3/3 seeds, > 2 SE),
+# ahead of the previous best (first-epoch-equivalent weight 0.05, +951).
+# every_epoch beat first_epoch at nearly every weight; weight 100 was
+# negative both ways (the bonus swamps the extrinsic stream for too long).
+# The optimum is task-specific — shadow's is weight 1 — so do not copy this
+# weight to another task without a screen.
+algorithm: ppo
+rollout_horizon: 16
+save_interval: 50
+save_best_after: 100
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${obs_dim}
+      hidden_dims: [256, 128, 64]
+      inputs: [obs]
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 64
+      action_dim: ${action_dim}
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs: {loc: loc, scale: scale, action: action, log_prob: log_prob, entropy: entropy}
+    value_head:
+      _include: ../blocks/value_heads/linear.yaml
+      input_dim: 64
+      inputs: {emb: emb}
+      outputs: {value: value}
+# Host mechanism only (one round = num_envs slots); the replay rules is algo_cfg.replay.
+buffer:
+  window_mode: default             # window modes require a window consumer
+  capacity_slots: ${num_envs}      # one round; a replay learner sets a multiple of num_envs
+  batch_slots: ${num_envs}         # slots consumed per update: one round
+  learner_read: zero_copy          # copy_out: multi-process hosts only
+algo_cfg:
+  normalization:
+    obs: {enabled: true, clip: 10.0}
+    reward: {enabled: true, mode: scalar, scale: 0.6}
+    value: {enabled: true, mode: running, clip: 5.0, update_from: values_and_returns}
+    advantage: {enabled: true, scope: rollout}
+  exploration:
+    type: dex_rl.algos.exploration.rnd.RND
+    weight: 10.0
+    obs_specs:
+      obs: {shape: ['${obs_dim}'], dtype: float32}
+    obs_clip: 5.0
+    reward_normalization: {enabled: true, mode: return_std, g_max: .inf, clip: null}
+    update_proportion: 1.0
+    predictor_update: every_epoch
+    optimizer: {type: torch.optim.Adam, lr: 1.0e-4}
+    target_graph:
+      embed:
+        _include: ../blocks/heads/mlp.yaml
+        input_dim: ${obs_dim}
+        output_dim: 64
+        hidden_dims: [128]
+        inputs: {emb: obs}
+        outputs: {prediction: rnd_emb}
+    predictor_graph:
+      embed:
+        _include: ../blocks/heads/mlp.yaml
+        input_dim: ${obs_dim}
+        output_dim: 64
+        hidden_dims: [128, 128]
+        inputs: {emb: obs}
+        outputs: {prediction: rnd_emb}
+  amp: true
+  gamma: 0.99
+  lam: 0.95
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.0003
+  clip_eps: 0.2
+  value_coef: 1.0
+  entropy_coef: 0.0
+  minibatch_size: 32768
+  num_epochs: 4
+  lr_scheduler:
+    type: dex_rl.utils.lr_scheduler.AdaptiveLRScheduler
+    kl_threshold: 0.008
+    schedule_type: legacy
+    lr_min: 1.0e-6
+    lr_max: 1.0e-2
+  num_updates: 500
+  max_grad_norm: 1.0
+  clip_value: true
+  bounds_loss_coef: 0.0001
+  bound_loss_type: bound
+  seq_length: 4
+  shuffle_data: false
+  # replay rules and planner: PPO defaults (src/dex_rl/algos/ppo/algo.py REPLAY_DEFAULTS); set only what differs

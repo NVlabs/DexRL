@@ -1,0 +1,12 @@
+type: LSTMEncoderBlock
+input_dim: ???
+lstm_units: ???
+lstm_layers: 1
+mlp_units: ???
+activation: elu
+layer_norm: true
+before_mlp: true
+concat_input: false
+concat_output: false
+inputs: ???
+outputs: ???

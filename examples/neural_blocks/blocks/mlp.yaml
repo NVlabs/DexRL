@@ -1,0 +1,4 @@
+# Preset for basic_usage.py's MLP block: architecture only. Sizes that vary and the bus wiring are
+# set where the preset is included.
+type: MLP
+hidden_dim: 32

@@ -1,0 +1,13 @@
+type: ImageEncoderBlock
+model: resnet18
+embed_dim: 128
+pretrained: true
+# update: BatchNorm follows the enclosing module's mode (the long-standing behaviour)
+# frozen: running statistics pinned for good (affine parameters still train)
+# follow_freeze: pinned while the block's parameters are frozen, following the module after an
+#                unfreeze (a frozen backbone is one function on the rollout and the learner);
+#                needs freeze: true
+bn_running_stats: update
+freeze: false
+inputs: ???
+outputs: ???

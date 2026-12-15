@@ -1,0 +1,66 @@
+DexRL README artwork
+
+dexrl-banner.svg is a self-contained SVG composition for the repository README.
+Its accessible title and description identify the images as simulation recordings.
+The green Dex wordmark follows the documentation brand. The small robot glyph is
+original geometric SVG line art; it does not contain or trace the third-party
+dashboard mascot. Shapes and typography remain editable vectors.
+
+Source: media authored by NVIDIA for the DexScale paper
+Source commit: 28adfb4ec2ce4eeff4c6912801f43b2cefd69c34
+Source directory: public/media/
+The selected source media are tracked at the commit above.
+
+Original posters are copied byte-for-byte. The selected video frame is decoded at
+full resolution to lossless WebP, with no scaling, retouching, recoloring or generated
+content. Each local WebP is embedded byte-for-byte in the SVG. SVG viewports crop
+the display without altering the source pixels. The feet-lift viewport retains the
+complete right-hand robot, including both hands gripping the bar and the elevated box.
+No image, font or script is fetched from another server.
+
+rizon-physx-v4.webp
+  Scene: Rizon-Sharpa Lift in PhysX simulation
+  Source: public/media/rizon-physx-v4.webp
+  SHA-256 of embedded/local WebP: 0c107ce86d5cccd9968e5773e48de918896e577a564f431a7930b5b14a0ae9a3
+  SVG viewport: source x=695.0000, y=0.0000, width=810.0000, height=1080.0000 pixels.
+
+fmb-assembly.webp
+  Scene: H2 Peg Insertion, robotic hand placing the blue peg into a matching fixture
+  Source: public/media/fmb-assembly.webp
+  SHA-256 of embedded/local WebP: cd763e5ff34a66aec1f02e6d4bb2115557eb4ad15dd1a328b958da4ec765bac9
+  SVG viewport: source x=664.0000, y=0.0000, width=1152.0000, height=1080.0000 pixels.
+
+barbox-gym-8.80s.webp
+  Scene: H2 Feet Box Lift, right-hand robot with hands on the bar and box elevated between its feet
+  Source: public/media/barbox-gym.mp4
+  SHA-256 of embedded/local WebP: a65488650e366a42f060f391fed315a8e7f43663776df652cb3a897440e1fcd9
+  SVG viewport: source x=936.8421, y=0.0000, width=846.3158, height=804.0000 pixels.
+  Source video SHA-256: 474201f607e9f84741093d91c99dd81412844948e8633eb4a445eef89a9cbc23
+  Source frame: index 220 at 8.80 seconds (25 fps).
+
+Frame extraction (run against the pinned source video):
+
+ffmpeg -i public/media/barbox-gym.mp4 -vf 'select=eq(n\,220)' -frames:v 1 -c:v libwebp -lossless 1 barbox-gym-8.80s.webp
+
+The selected frame shows the box above the ground while the robot hangs from the
+bar. The insertion panel uses the original project poster for Peg Insertion.
+
+To update artwork, replace the selected source files and data:image/webp;base64
+payloads together, update hashes/timestamps and the accessible description, then
+review both standalone and narrow README rendering. These recordings make no
+performance, real-world deployment or hardware-validation claim.
+
+Documentation share preview
+
+social-preview.png is a 1200 x 630 native browser raster export of
+dexrl-banner.svg. The vector is displayed at 1200 x 540, centered
+vertically with a #f5f8f2 background and no change to its imagery or layout.
+It uses the same source recordings and attribution described above.
+Exported with Chromium at device scale 1; no generated or retouched pixels.
+PNG SHA-256: d2edc34f361a832957376f25cdf54c29b140cbc8ac12d5a339627c88cf4261d8
+
+Re-export after changing the README banner: open an HTML wrapper with a
+1200 x 630 viewport, zero body margin, the background above and a centered
+1200 x 540 img referencing the SVG. Wait for the image to finish loading, then
+capture the viewport as PNG. The docs emit an absolute share-image URL only
+when DOCS_SITE_URL supplies a deployed HTTP(S) site address.

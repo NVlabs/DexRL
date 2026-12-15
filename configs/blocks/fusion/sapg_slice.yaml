@@ -1,0 +1,6 @@
+type: SapgSliceBlock
+start: ???
+# null = to the end of the last dimension; negative indices count from the end
+stop: null
+inputs: ???
+outputs: ???

@@ -1,0 +1,9 @@
+type: MLPHeadBlock
+input_dim: ???
+# Each usage must set exactly one of output_dim (vector) or output_shape (event).
+output_dim: null
+output_shape: null
+hidden_dims: [512, 256]
+activation: elu
+inputs: ???
+outputs: ???

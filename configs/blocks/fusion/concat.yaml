@@ -1,0 +1,7 @@
+type: ConcatBlock
+concat_dim: -1
+# input bus keys whose gradient is stopped before the concatenation (an aux head reading the
+# trunk embedding without training it); [] = every input carries its gradient
+detach_inputs: []
+inputs: ???
+outputs: ???

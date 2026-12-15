@@ -1,0 +1,186 @@
+# Logical windows: loss anchors link across slots, so the ring behaves like the per-step
+# buffer this operating point was measured on (develop parity).
+# Logical mode extends eligibility as contiguous context arrives.
+# Reward figures below are historical, not validation of this slot layout.
+#
+# Recurrent SAC: the feed-forward CleanRL-matched config with LSTM
+# encoders (128 units) in both actor and critic, plus R2D2-style sequence
+# replay — stored state seeding the window and a burn-in prefix of equal length.
+#
+# Every algorithmic setting is carried over unchanged from the feed-forward
+# config (dex_rl_sac_cfg.yaml) so the pair is directly comparable; only the
+# encoders, the critic's action-injection point and the `recurrent` block differ.
+#
+# The critic takes the action AFTER the recurrence, which QCritic enforces: the
+# state must encode the observation history alone, so one unroll serves both the
+# stored action of the TD loss and the policy's action in the actor loss. The
+# action must then still pass through the `post` MLP before the value — wired
+# straight into the linear head, Q is affine in the action, dQ/da is one constant
+# vector for every state, and the actor collapses to a constant action.
+#
+# batch_size counts windows, not transitions. Env steps, gradient steps and
+# transitions-per-gradient-step are all matched to the feed-forward config,
+# leaving recurrence as the only difference. num_envs has no CleanRL analogue.
+#
+# rollout_horizon is 16 (and num_updates 300) so the horizon covers whole
+# windows: the collector marks boundaries relative to the rollout while the
+# replay ring's windows do not restart. The env-step total is unchanged.
+algorithm: sac
+rollout_horizon: 16   # as measured; logical windows link slots for burn_in + seq_length + n_step
+
+# 65,536 slots = 16 rounds of 4096 envs, x T=16; 1,048,576 main transitions (trailing context excluded).
+buffer:
+  window_mode: logical  # default | trailing
+  capacity_slots: 65536
+  learner_read: zero_copy          # copy_out: multi-process hosts only
+save_interval: 200
+save_best_after: 400
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/lstm.yaml
+      input_dim: ${obs_dim}
+      lstm_units: 128
+      lstm_layers: 1
+      mlp_units: []
+      layer_norm: false
+      before_mlp: true
+      concat_input: false
+      concat_output: false
+      inputs: {x: obs, dones: _dones}
+      predict_inputs: {x: obs}
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 128
+      action_dim: ${action_dim}
+      sigma_mode: predicted_diagonal
+      log_std_bounds: [-5.0, 2.0]
+      log_std_mode: tanh
+      # CleanRL's fc_logstd sits mid-range at init, i.e. sigma ~ exp(-1.5).
+      log_std_init: -1.5
+      squash: tanh
+      action_bounds: ???
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        mode: mode
+        log_prob: log_prob
+        entropy: entropy
+q_critic:
+  num_critics: 2
+  normalize_input: false
+  optimizer: {type: torch.optim.Adam, lr: 0.001}
+  lr_scheduler: null
+  obs_specs:
+    # Same bus key the actor reads, so the critic costs no extra storage.
+    # Spelled out like the policy block: for a flat Isaac Lab env the bus key
+    # is 'obs' while the env's own space key is 'policy', so '???' (which
+    # resolves against real env keys) would not match.
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/lstm.yaml
+      input_dim: ${obs_dim}
+      lstm_units: 128
+      lstm_layers: 1
+      mlp_units: []
+      layer_norm: false
+      before_mlp: true
+      concat_input: false
+      concat_output: false
+      inputs: {x: obs, dones: _dones}
+      predict_inputs: {x: obs}
+      outputs: {embedding: q_emb}
+    fuse:
+      _include: ../blocks/fusion/concat.yaml
+      inputs: [q_emb, action]
+      outputs: [q_fused]
+    post:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${eval:'128 + ${action_dim}'}
+      hidden_dims: [256, 256]
+      inputs: [q_fused]
+      outputs: {embedding: q_head_in}
+    q_head:
+      _include: ../blocks/value_heads/linear.yaml
+      input_dim: 256
+      inputs: {emb: q_head_in}
+      outputs: {value: value}
+algo_cfg:
+  replay:                          # sampling / retention / flow_control: OffPolicy defaults (src/dex_rl/algos/off_policy/algo.py REPLAY_DEFAULTS)
+    min_complete_slots: 528       # complete slots before the first draw = 8448 transitions / T=16
+  policy_loss: sac
+  # SAC scores the actor against the ensemble min, its clipped double-Q.
+  actor_q_reduction: min
+  gamma: 0.99
+  n_step: 1
+  # 16 windows x 16 gradient-carrying rows = 256 transitions per step, the
+  # same count the feed-forward config trains on.
+  batch_size: 16
+  # 64, not 16: this config runs 300 iterations to the feed-forward config's
+  # 1200 (a 16-step horizon against a 4-step one at the same env-step budget),
+  # so 64 per iteration matches its 19,200 total gradient steps. Equal env
+  # steps AND equal gradient steps, leaving recurrence as the only difference.
+  gradient_steps: 64
+  # A recurrent sample spans burn_in + seq_length + n_step = 33 rows per
+  # env, so the ring must hold 33 * 256 = 8448 transitions before the first
+  # gradient step — above CleanRL's learning_starts for SAC, which has no
+  # window to fill.
+  policy_delay: 1
+  # CleanRL clips no gradients in SAC.
+  max_grad_norm: .inf
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.0003
+  # Constant by default. Declared rather than omitted so a sweep can set it:
+  # the override applier resolves dotted paths against the base config and
+  # raises on a key that is not already there.
+  lr_scheduler: null
+  target:
+    tau: 0.005
+    update_freq: 1
+    reduction: min
+    policy_source: live
+    action_noise: null
+  entropy:
+    enabled: true
+    tune: true
+    init_alpha: 1.0
+    target_entropy: null      # null = -dim(A), the SAC convention
+    # Unrolling the soft Bellman equation puts an entropy term at every step
+    # from t+1 on, not only at the bootstrap. `none` omits the interior ones:
+    # exact at n_step 1, and biased low above it.
+    n_step_correction: none
+    # Ceiling on the tuned temperature; null leaves it unbounded.
+    alpha_max: null
+    optimizer: {type: torch.optim.Adam, lr: 0.001}
+    # Constant by default. Declared so a sweep can set it — the
+    # actor and the critics each take one and the temperature did not.
+    lr_scheduler: null
+  recurrent:
+    seq_length: 16
+    burn_in: 16
+    state_init: stored
+    # The critics never act, so nothing is ever snapshotted for them and they
+    # zero-start every window. Declared rather than left to its default so a
+    # sweep can set it — an override resolves against the base config and
+    # raises on a key that is not already there.
+    critic_state_init: zero
+    # Spacing of window starts; equal to seq_length the windows tile. Declared
+    # for the same reason.
+    stride: 16
+  normalization:
+    obs: {enabled: false, clip: null}
+    reward: {enabled: false}
+  num_updates: 300
+  amp: false

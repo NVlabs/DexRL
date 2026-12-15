@@ -1,0 +1,143 @@
+# Logical windows: loss anchors link across slots, so the ring behaves like the per-step
+# buffer this operating point was measured on (develop parity).
+# Trailing/logical variants extend eligibility; see docs/replay_windows.md.
+# Reward figures below are historical, not validation of this slot layout.
+#
+# TD3, matched component-for-component to CleanRL td3_continuous_action.py.
+#
+# Matched: [256, 256] actor and critic, twin critics with the min target,
+# deterministic tanh actor, exploration noise 0.1, target-policy smoothing at
+# std 0.2 clipped to 0.5, policy_lr = q_lr = 3e-4, tau 0.005, gamma 0.99,
+# one-step targets, no gradient clipping, and no observation or reward
+# normalization.
+#
+# Deviates on the actor cadence: CleanRL delays the policy and target updates by
+# 2 critic steps, this updates every step. Measured on cartpole over 10 seeds a
+# side, scoring the tail of the curve rather than its last point: +30.6 return
+# (p=0.032), and better at both reward-normalization settings. The direct
+# cell-vs-baseline comparison was +17.8 at p=0.249, so the support is the pooled
+# main effect, not that one contrast. CleanRL runs a single environment where a
+# gradient step is one transition; here 256 envs and 16 gradient steps per
+# iteration make the actor-to-critic update ratio a different quantity, which is
+# the likely reason the reference value does not carry over.
+#
+# Exploration differs in form, not in scale: CleanRL adds clipped Gaussian noise
+# to the deterministic action, while this samples a truncated Gaussian of the
+# same width around it. Both are bounded; the truncated form keeps an exact
+# log-probability, which the shared action-head machinery needs.
+#
+# No CleanRL analogue: num_envs, rollout_horizon and gradient_steps.
+algorithm: td3
+rollout_horizon: 4
+
+# 262,144 slots = 64 rounds of 4096 envs, x T=4; 1,048,576 main transitions (trailing context excluded).
+buffer:
+  window_mode: logical  # default | trailing
+  capacity_slots: 262144
+  learner_read: zero_copy          # copy_out: multi-process hosts only
+save_interval: 200
+save_best_after: 400
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${obs_dim}
+      hidden_dims: [256, 256]
+      inputs: [obs]
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 256
+      action_dim: ${action_dim}
+      # Deterministic actor: `mode` is tanh(loc) mapped into the box, and
+      # sampling adds a fixed-width bounded perturbation around it.
+      sigma_mode: fixed
+      fixed_sigma: 0.1
+      log_std_bounds: [-5.0, 2.0]
+      squash: truncated
+      tanh_loc: true
+      action_bounds: ???
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        mode: mode
+        log_prob: log_prob
+        entropy: entropy
+q_critic:
+  num_critics: 2
+  normalize_input: false
+  optimizer: {type: torch.optim.Adam, lr: 0.0003}
+  lr_scheduler: null
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    concat:
+      _include: ../blocks/fusion/concat.yaml
+      inputs: [obs, action]
+      outputs: [q_input]
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${eval:'${obs_dim} + ${action_dim}'}
+      hidden_dims: [256, 256]
+      inputs: [q_input]
+      outputs: {embedding: q_emb}
+    q_head:
+      _include: ../blocks/value_heads/linear.yaml
+      input_dim: 256
+      inputs: {emb: q_emb}
+      outputs: {value: value}
+algo_cfg:
+  replay:                          # sampling / retention / flow_control: OffPolicy defaults (src/dex_rl/algos/off_policy/algo.py REPLAY_DEFAULTS)
+    min_complete_slots: 6250      # complete slots before the first draw = 25000 transitions / T=4
+  policy_loss: td3
+  # TD3 as published maximizes Q at the deterministic action. DrQ-v2 instead
+  # differentiates a reparameterized draw of the actor's own exploration
+  # distribution, averaging the objective over the noise it will act with.
+  actor_action: mode
+  # TD3 scores the actor against critic 0 alone: the min is a target
+  # correction, and applying it here too would bias the policy gradient toward
+  # whichever critic is momentarily most pessimistic.
+  actor_q_reduction: first
+  gamma: 0.99
+  n_step: 1
+  batch_size: 256
+  gradient_steps: 16
+  policy_delay: 1
+  max_grad_norm: .inf
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.0003
+  # Constant by default. Declared rather than omitted so a sweep can set it:
+  # the override applier resolves dotted paths against the base config and
+  # raises on a key that is not already there.
+  lr_scheduler: null
+  target:
+    tau: 0.005
+    update_freq: 1          # TD3 refreshes targets on the actor's cadence
+    reduction: min
+    policy_source: lagged
+    # std / clip are in units of the action half-range, as in the paper.
+    action_noise: {std: 0.2, clip: 0.5}
+  entropy:
+    enabled: false
+  normalization:
+    obs: {enabled: false, clip: null}
+    reward: {enabled: false}
+  num_updates: 1200
+  amp: false
+  # Compile the optimizer steps' forwards -- the critic's and the actor's context and losses, the
+  # temperature's, RND's predictor loss -- and the critic step's n-step reduction; the step
+  # protocol stays eager. Measured on the shadow hand over three paired seeds: 1.25-1.30x
+  # throughput, reward unchanged (+0.9% / +1.4% AUC, inside the seed spread). Recurrent runs and
+  # shared trunks compile too (the refusals were the torch 2.5.1 image's); the
+  # LSTM configs leave it null by choice.
+  compile_mode: default

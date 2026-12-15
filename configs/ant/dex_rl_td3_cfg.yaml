@@ -1,0 +1,118 @@
+# TD3 on ant (Isaac-Ant-Direct, Isaac Lab 3) with a distributional (C51) critic.
+#
+# TUNED Oct 2026 (wall-clock study). Every knob TD3 shares with SAC
+# takes the tuned SAC value from dex_rl_sac_cfg.yaml beside this file (horizon, n_step, batch, gradient
+# steps, grad norm, tau, learning rates, support, reward scaling, ring, num_updates, networks): a 60-trial
+# TD3 search over those knobs peaked at 8.1k on ant, the SAC chassis gives TD3 9.0-9.7k everywhere. The
+# TD3-only knobs come from a 4 x 3 x 4 grid (target noise std x clip x exploration sigma, 2 seeds per cell)
+# on one L40S at 4096 envs with the recorded, compiled gradient step: smoothing noise
+# 0.33 clipped at 2 std is the one value that is best or within noise of best on ant, shadow FF and shadow
+# LSTM; the exploration sigma is per task. This cell at the 10-minute budget: 9436 mean reward [9225 /
+# 9648] vs PPO 7505 (5-seed confirmation).
+algorithm: td3
+rollout_horizon: 2
+
+# 122 rounds of 4096 envs x T=2 = 499,712 slots = 999,424 transitions (the 1M ring).
+buffer:
+  _include: buffer_td3.yaml
+save_interval: 100
+save_best_after: 200
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${obs_dim}
+      hidden_dims: [512, 256, 128]
+      inputs: [obs]
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 128
+      action_dim: ${action_dim}
+      # Deterministic actor: `mode` is tanh(loc) mapped into the box, and
+      # sampling adds a fixed-width bounded perturbation around it.
+      sigma_mode: fixed
+      fixed_sigma: 0.2
+      log_std_bounds: [-5.0, 2.0]
+      squash: truncated
+      tanh_loc: true
+      action_bounds: ???
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        mode: mode
+        log_prob: log_prob
+        entropy: entropy
+q_critic:
+  num_critics: 2
+  normalize_input: true
+  optimizer: {type: torch.optim.Adam, lr: 1.5e-3, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    concat:
+      _include: ../blocks/fusion/concat.yaml
+      inputs: [obs, action]
+      outputs: [q_input]
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${eval:'${obs_dim} + ${action_dim}'}
+      hidden_dims: [512, 256, 128]
+      inputs: [q_input]
+      outputs: {embedding: q_emb}
+    q_head:
+      _include: ../blocks/value_heads/categorical.yaml
+      input_dim: 128
+      num_atoms: 101
+      v_min: -6.0
+      v_max: 6.0
+      inputs: {emb: q_emb}
+      outputs: {value: value}
+algo_cfg:
+  replay:
+    min_complete_slots: 12288     # the floor: three rounds hold the n_step + 1 = 6 span at T=2
+  policy_loss: td3
+  actor_action: mode
+  # The ensemble min for the actor too: the shadow-hand TD3 family's measured
+  # operating point, now shared by every TD3 task.
+  actor_q_reduction: min
+  gamma: 0.99
+  n_step: 5
+  batch_size: 4096
+  gradient_steps: 4
+  policy_delay: 1
+  max_grad_norm: 1.0
+  q_divergence_limit: 1000000.0
+  optimizer: {type: torch.optim.Adam, lr: 1.5e-4, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  target:
+    tau: 0.1
+    update_freq: 1
+    reduction: min
+    policy_source: lagged
+    # std / clip are in units of the action half-range, as in the paper; the clip is two std (the grid's
+    # 1x clipped a third of the draws and lost nothing, 4x -- effectively unclipped -- lost 200-500 on every task).
+    action_noise: {std: 0.33, clip: 0.66}
+  entropy:
+    enabled: false
+  normalization:
+    obs: {enabled: true, clip: 10.0}
+    reward: {enabled: true, mode: return_std, g_max: 6.0}
+  num_updates: 10915                # the 10-minute budget on an L40S (timing model); the cosine anneal lands there
+  amp: false
+  compile_mode: default
+  cuda_graph: true

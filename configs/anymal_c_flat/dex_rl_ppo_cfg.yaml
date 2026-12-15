@@ -1,0 +1,67 @@
+algorithm: ppo
+rollout_horizon: 24
+save_interval: 50
+save_best_after: 100
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${obs_dim}
+      hidden_dims: [128, 128, 128]
+      inputs: [obs]
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 128
+      action_dim: ${action_dim}
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs: {loc: loc, scale: scale, action: action, log_prob: log_prob, entropy: entropy}
+    value_head:
+      _include: ../blocks/value_heads/linear.yaml
+      input_dim: 128
+      inputs: {emb: emb}
+      outputs: {value: value}
+# Host mechanism only (one round = num_envs slots); the replay rules is algo_cfg.replay.
+buffer:
+  window_mode: default             # window modes require a window consumer
+  capacity_slots: ${num_envs}      # one round; a replay learner sets a multiple of num_envs
+  batch_slots: ${num_envs}         # slots consumed per update: one round
+  learner_read: zero_copy          # copy_out: multi-process hosts only
+algo_cfg:
+  num_updates: 1500
+  normalization:
+    obs: {enabled: false, clip: 10.0}
+    reward: {enabled: true, mode: scalar, scale: 0.6}
+    value: {enabled: true, mode: running, clip: 5.0, update_from: values_and_returns}
+    advantage: {enabled: true, scope: rollout}
+  amp: true
+  gamma: 0.99
+  lam: 0.95
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.001
+  clip_eps: 0.2
+  value_coef: 1.0
+  entropy_coef: 0.005
+  minibatch_size: 24576
+  num_epochs: 5
+  lr_scheduler:
+    type: dex_rl.utils.lr_scheduler.AdaptiveLRScheduler
+    kl_threshold: 0.01
+    schedule_type: legacy
+    lr_min: 1.0e-6
+    lr_max: 1.0e-2
+  max_grad_norm: 1.0
+  clip_value: true
+  bounds_loss_coef: 0.0
+  bound_loss_type: bound
+  seq_length: 4
+  shuffle_data: false
+  # replay rules and planner: PPO defaults (src/dex_rl/algos/ppo/algo.py REPLAY_DEFAULTS); set only what differs

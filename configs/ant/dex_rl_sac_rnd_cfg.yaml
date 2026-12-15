@@ -1,0 +1,159 @@
+# Ant SAC + RND exploration on the off-policy path: dex_rl_sac_cfg.yaml plus the
+# exploration block — every other constant is that file's (tuned there for the 4096-env
+# operating point; read its header before changing one). The bonus is scored per
+# gradient step on the sampled batch's own observations and added to the TD target's
+# reward as weight * bonus (the RND recipe URL Benchmark's agents run).
+#
+# 2026-09-05 screen (4096 envs, compiled
+# critic/actor halves as shipped (compile_mode: default) with the RND step eager at the time --
+# RND's predictor loss compiles with the other optimizer steps; tail-10%
+# reward at 32.8M env steps, n=3 per arm, paired vs plain
+# SAC's 9424 +/- 90 in the same batch): weight 0.1 +314 +/- 89, 1 +72 +/- 270 (n=4),
+# 3 +465 +/- 182, 10 +751 +/- 143 (shipped). The weight is task-specific, as under PPO. The
+# paired plain-SAC baseline sat below the 9.5k-10.2k band the parent header quotes (same
+# code, three seeds on another day); judge the deltas against their own paired baseline.
+algorithm: sac
+rollout_horizon: 8
+
+# 499,712 slots (buffer_sac.yaml, the tuned ring) = 122 rounds of 4096 envs, x T=8; 3,997,696 main transitions
+# (trailing context excluded).
+buffer:
+  _include: buffer_sac.yaml
+save_interval: 100
+save_best_after: 200
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${obs_dim}
+      hidden_dims: [512, 256, 128]
+      inputs: [obs]
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 128
+      action_dim: ${action_dim}
+      sigma_mode: predicted_diagonal
+      log_std_bounds: [-5.0, 2.0]
+      squash: tanh
+      action_bounds: ???
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        mode: mode
+        log_prob: log_prob
+        entropy: entropy
+q_critic:
+  num_critics: 2
+  normalize_input: true
+  optimizer: {type: torch.optim.Adam, lr: 0.0020471845163022593}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  obs_specs:
+    # Bus key 'obs', not '???': a flat Isaac Lab env's own space key is 'policy'.
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    concat:
+      _include: ../blocks/fusion/concat.yaml
+      inputs: [obs, action]
+      outputs: [q_input]
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${eval:'${obs_dim} + ${action_dim}'}
+      hidden_dims: [512, 256, 128]
+      inputs: [q_input]
+      outputs: {embedding: q_emb}
+    q_head:
+      _include: ../blocks/value_heads/categorical.yaml
+      input_dim: 128
+      # Searched support (v_min = -0.1 * v_max); sized for Isaac-Ant-Direct on IL3 only.
+      num_atoms: 251
+      v_min: -223.9142
+      v_max: 2239.1422
+      inputs: {emb: q_emb}
+      outputs: {value: value}
+algo_cfg:
+  replay:                          # sampling / retention / flow_control: OffPolicy defaults (src/dex_rl/algos/off_policy/algo.py REPLAY_DEFAULTS)
+    min_complete_slots: 4096      # complete slots before the first draw = 32768 transitions / T=8
+  policy_loss: sac
+  actor_q_reduction: min
+  gamma: 0.99
+  n_step: 2
+  batch_size: 9088
+  gradient_steps: 64
+  policy_delay: 1
+  max_grad_norm: 1.0
+  optimizer:
+    type: torch.optim.Adam
+    lr: 0.0009559346829501464
+  # T_max fills from algo_cfg.num_updates, here and for the critic.
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  target:
+    tau: 0.06440045151035394
+    update_freq: 1
+    reduction: min
+    policy_source: live
+    action_noise: null
+  entropy:
+    enabled: true
+    tune: true
+    init_alpha: 0.0022544578794823455
+    target_entropy: null
+    # `none` omits the interior entropy terms: exact at n_step 1, biased low above it.
+    n_step_correction: none
+    alpha_max: null
+    optimizer: {type: torch.optim.Adam, lr: 0.0003}
+    lr_scheduler: null
+  normalization:
+    obs: {enabled: true, clip: 10.0}
+    reward: {enabled: false}
+  exploration:
+    type: dex_rl.algos.exploration.rnd.RND
+    weight: 10.0
+    obs_specs:
+      obs: {shape: ['${obs_dim}'], dtype: float32}
+    obs_clip: 5.0
+    # URL Benchmark's normalization: the running std of the prediction errors themselves,
+    # advanced from the batches scored (inside score_batch), not from fresh rows.
+    reward_normalization: {enabled: true, mode: reward_std, clip: null}
+    update_proportion: 1.0
+    # fused: the predictor step's non-finite skip then resolves on device. A plain Adam
+    # reads the verdict on the host -- one sync per score_batch, 64 per update here -- and
+    # was the only sync left in the gradient step.
+    optimizer: {type: torch.optim.Adam, lr: 1.0e-4, fused: true}
+    target_graph:
+      embed:
+        _include: ../blocks/heads/mlp.yaml
+        input_dim: ${obs_dim}
+        output_dim: 64
+        hidden_dims: [128]
+        inputs: {emb: obs}
+        outputs: {prediction: rnd_emb}
+    predictor_graph:
+      embed:
+        _include: ../blocks/heads/mlp.yaml
+        input_dim: ${obs_dim}
+        output_dim: 64
+        hidden_dims: [128, 128]
+        inputs: {emb: obs}
+        outputs: {prediction: rnd_emb}
+  # Inert against a categorical critic (|Q| <= v_max); kept for a scalar-head ablation.
+  q_divergence_limit: 1000000.0
+  num_updates: 1000
+  amp: false
+  # Compiles each optimizer step's forward -- the critic's, the actor's, the temperature's and
+  # RND's predictor loss -- and the critic step's n-step reduction; the step protocol stays eager.
+  # Measured on the shadow hand over three paired seeds: 1.25-1.30x throughput, reward unchanged.
+  compile_mode: default

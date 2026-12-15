@@ -1,0 +1,119 @@
+# TD3 on the OpenAI-FF shadow hand with a DISTRIBUTIONAL (C51) critic.
+#
+# TUNED Oct 2026 (wall-clock study). Every knob TD3 shares with SAC
+# takes the tuned SAC value from dex_rl_sac_cfg.yaml beside this file (horizon, n_step, batch, gradient
+# steps, grad norm, tau, learning rates, support, reward scaling, ring, num_updates, networks -- the critic
+# MLP drops the LayerNorm the previous TD3 file had, as SAC's never had one). The TD3-only knobs come from a
+# 4 x 3 x 4 grid (target noise std x clip x exploration sigma, 2 seeds per cell) on one L40S
+# at 4096 envs with the recorded, compiled gradient step: smoothing noise 0.33 clipped
+# at 2 std is best or within noise of best on every task; the exploration sigma is per task. This cell at the
+# 90-minute budget: 12378 mean reward [12413 / 12342] vs PPO 10304 and the tuned SAC 12254 (5-seed
+# confirmation).
+algorithm: td3
+rollout_horizon: 1
+
+# 732 rounds of 4096 envs x T=1 = 2,998,272 slots = 2,998,272 transitions (the 3M ring: the FF level is
+# ring-limited at 90 minutes -- 1M 12.1k, 3M 12.25k, 10M 12.3k under SAC).
+buffer:
+  _include: buffer_td3.yaml
+save_interval: 200
+save_best_after: 100
+clip_actions: 1.0
+obs_dim: ???
+action_dim: ???
+critic_obs_dim: ???
+policy:
+  obs_specs:
+    obs: {shape: ['${obs_dim}'], dtype: float32}
+  graph:
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${obs_dim}
+      hidden_dims: [400, 400, 200, 100]
+      inputs: [obs]
+      outputs: {embedding: emb}
+    action_head:
+      _include: ../blocks/action_heads/gaussian.yaml
+      input_dim: 100
+      action_dim: ${action_dim}
+      sigma_mode: fixed
+      fixed_sigma: 0.02
+      log_std_bounds: [-5.0, 2.0]
+      squash: truncated
+      tanh_loc: true
+      action_bounds: ???
+      inputs: {emb: emb, action: action}
+      outputs: {loc: loc, scale: scale, log_prob: log_prob, entropy: entropy}
+      predict_inputs: {emb: emb}
+      predict_outputs:
+        loc: loc
+        scale: scale
+        action: action
+        mode: mode
+        log_prob: log_prob
+        entropy: entropy
+q_critic:
+  num_critics: 2
+  normalize_input: true
+  optimizer: {type: torch.optim.Adam, lr: 1.5e-3, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  obs_specs:
+    critic_obs: {shape: ['${critic_obs_dim}'], dtype: float32}
+  graph:
+    concat:
+      _include: ../blocks/fusion/concat.yaml
+      inputs: [critic_obs, action]
+      outputs: [q_input]
+    encoder:
+      _include: ../blocks/encoders/mlp.yaml
+      input_dim: ${eval:'${critic_obs_dim} + ${action_dim}'}
+      hidden_dims: [512, 512, 256, 128]
+      inputs: [q_input]
+      outputs: {embedding: q_emb}
+    q_head:
+      _include: ../blocks/value_heads/categorical.yaml
+      input_dim: 128
+      num_atoms: 101
+      v_min: -6.0
+      v_max: 6.0
+      inputs: {emb: q_emb}
+      outputs: {value: value}
+algo_cfg:
+  replay:
+    min_complete_slots: 24576     # the floor: six rounds hold the n_step + 1 = 6 span at T=1
+  policy_loss: td3
+  actor_action: mode
+  actor_q_reduction: min
+  gamma: 0.998
+  n_step: 5
+  batch_size: 4096
+  gradient_steps: 4
+  policy_delay: 1
+  max_grad_norm: 1.0
+  q_divergence_limit: 1000000.0
+  optimizer: {type: torch.optim.Adam, lr: 1.5e-4, fused: true, capturable: true}
+  lr_scheduler:
+    type: torch.optim.lr_scheduler.CosineAnnealingLR
+    eta_min: 3.0e-5
+  target:
+    tau: 0.1
+    update_freq: 1
+    reduction: min
+    policy_source: lagged
+    # std / clip in units of the action half-range; the clip is two std (see the ant file).
+    action_noise: {std: 0.33, clip: 0.66}
+  entropy:
+    enabled: false
+  normalization:
+    obs: {enabled: true, clip: 5.0}
+    # PPO's constant for this task, as the shipped TD3 config also uses. Measured 2026-10-02: the shipped
+    # TD3 shadow configs under the recorded step reach 12.3k (FF) / 12.5k (LSTM) at the wall-clock budgets,
+    # while the return_std study's best point reached 10.4k / 11.3k -- the running divisor chases the
+    # task's 10-100x return growth; a fixed scale is stationary.
+    reward: {enabled: true, mode: scalar, scale: 0.01}
+  num_updates: 57980                # the 90-minute budget on an L40S (timing model); the cosine anneal lands there
+  amp: false
+  compile_mode: default
+  cuda_graph: true

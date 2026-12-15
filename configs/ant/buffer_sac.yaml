@@ -1,0 +1,4 @@
+window_mode: logical  # default | trailing
+capacity_slots: 499712  # 122 rounds of 4096 envs: 999,424 transitions at dex_rl_sac_cfg.yaml's T=2 (the tuned 1M ring),
+                        # 3,997,696 at dex_rl_sac_rnd_cfg.yaml's T=8 (both include this file)
+learner_read: zero_copy  # copy_out requires a multi-process host
