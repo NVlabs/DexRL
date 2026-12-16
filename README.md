@@ -62,8 +62,11 @@ graphs of named blocks. It never imports `dex_rl`, so you can use it on its own.
 - **Wire models in configuration.** Blocks read and write named tensors; the
   graph, its wiring and block sizes live in YAML, and presets compose through
   `_include`.
-- **Use any `nn.Module`.** A dotted class path such as `torch.nn.Linear` becomes
-  a block without a subclass; register your own blocks and losses with a decorator.
+- **Wrap stateless modules.** A dotted class path such as `torch.nn.Linear` becomes
+  a block with batched tensor inputs and outputs; use `StatefulBlock` for recurrent
+  state. A dotted loss type wraps an `nn.Module` or callable as a `Loss` without
+  a subclass. Register custom blocks with their own
+  configuration class and a decorator.
 - **Keep recurrent state in the block.** Stateful blocks keep their state off
   the tensor bus; the graph initializes, resets, detaches and snapshots it.
 - **Reuse weights.** Share a block's weights under another wiring, or load and

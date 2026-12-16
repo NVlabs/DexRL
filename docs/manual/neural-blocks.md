@@ -6,7 +6,7 @@
 a graph of **blocks** that read and write named tensors. The graph, its wiring
 and every block's size live in configuration, so swapping or resizing a block,
 rewiring the graph or loading pretrained weights is a configuration edit. A new
-kind of block is a class and a decorator.
+kind of block has a class, its own configuration class and a registration decorator.
 
 It is a domain-agnostic PyTorch library, installed with DexRL as its own
 top-level package. It never imports `dex_rl`, so another project can build on it
@@ -20,8 +20,8 @@ alone. DexRL builds its policies and critics with it.
 | `Block` and `StatefulBlock` | A block returns only its declared outputs and never mutates the bus; a stateful block (RNN, SSM, KV cache) keeps its state on the block, never on the bus |
 | Graph-driven state lifecycle | `init_state`, `get_state` / `set_state`, `reset_state(dones)`, `detach_state` and `clear_state` for per-sample resets, truncated backpropagation through time, snapshots and IID batches |
 | Separate prediction path | `predict_inputs` / `predict_outputs` wire `predict()` differently from `forward()`, for example to read fewer inputs or write other output keys |
-| Wiring validation | `graph.validate(initial_keys)` names the first bus key a block reads that no input or earlier block provides |
-| Any `nn.Module` as a block | A dotted class path such as `torch.nn.Linear` wraps a stateless module as a block, or a module or function as a loss, without a subclass |
+| Wiring validation | `graph.validate(initial_keys)` checks input keys against the union of earlier forward and prediction outputs |
+| Wrap stateless modules | A dotted class path such as `torch.nn.Linear` wraps a module with batched tensor inputs and outputs as a block; use `StatefulBlock` for recurrent state. A dotted loss type wraps an `nn.Module` or callable as a `Loss` through `WrapModuleLoss`, without a subclass |
 | Losses | A `Loss` reads bus tensors and returns named scalars; `CompositeLoss` returns their weighted total and the components |
 | Weight sharing | A graph entry with `shared_with` reuses an earlier block's weights with its own wiring |
 | Pretrained, frozen blocks | `checkpoint` and `checkpoint_prefix` load a block's weights, and `freeze` fixes them, when the block is built |
@@ -62,9 +62,10 @@ assert graph.predict({"obs": obs})["action"].shape == (8, 4)
 order. The encoder writes the bus key `emb`, which the head reads. `forward`
 returns a new bus holding the inputs and every block's outputs; `predict` runs
 the same blocks on their prediction wiring, so the head writes `action` instead
-of `out`. `validate` checks that every bus key a block reads is an input or an
-earlier block's output; it does not check tensor shapes. Every bus tensor has
-the batch dimension first.
+of `out`. Validation checks input keys against the initial keys and the union of
+earlier forward and prediction outputs; it does not check tensor shapes or validate
+each execution path separately. Run both paths when their wiring differs. Every
+bus tensor has the batch dimension first.
 
 The same graph as a configuration file:
 
@@ -87,7 +88,8 @@ graph:
 
 Load it with `neural_blocks.utils.yaml_load.load_yaml`, which resolves
 `_include`, and pass its `graph` section to `BlockGraphConfig.from_dict`. To
-write your own block class, register it with `@register_block` as shown in
+write your own block class, give it its own `BlockConfig` subclass through
+`config_cls` and register it with `@register_block` as shown in
 [adding a block](../neural_blocks.md#adding-a-block); a registered block is
 named by its class name in `type`.
 
@@ -134,7 +136,8 @@ the library, see [extend DexRL](extending.md).
   [public API](../../src/neural_blocks/__init__.py) are in the repository.
 
 :::{warning}
-Graph configurations are trusted input. A dotted `type` imports and constructs
-the class it names, `_include` reads the path it names and `checkpoint` loads the
-file it names. Build graphs only from configurations you trust.
+Graph configurations are trusted input. A dotted `type` imports its module,
+running its top-level code, and constructs the named module class. This can execute
+arbitrary code. `_include` reads the path it names and `checkpoint` loads the file
+it names. Build graphs only from configurations you trust.
 :::
