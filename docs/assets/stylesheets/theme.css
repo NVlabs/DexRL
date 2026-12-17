@@ -126,13 +126,6 @@ body:has(.dex-landing-hero) #build-your-first-learning-loop > h2 { margin-top: 3
 .dex-hero-actions a:focus-visible { outline: 3px solid #d9f3bb; outline-offset: 4px; }
 .bd-article .dex-hero-methods { display: flex; flex-wrap: wrap; gap: .55rem; margin: 1.4rem 0 0; color: #c1ceb9; font-family: var(--pst-font-family-monospace); font-size: .7rem; letter-spacing: .015em; }
 .dex-hero-methods span { color: #7c9a6b; }
-.dex-package-strip { display: flex; gap: 1.5rem; align-items: center; justify-content: space-between; margin-top: 1.5rem; padding: .6rem 0 1.4rem; border-bottom: 1px solid var(--pst-color-border); color: var(--pst-color-text-muted); font-size: .78rem; }
-.dex-package-strip b { display: block; color: var(--pst-color-text-base); font-size: .92rem; }
-.dex-package-strip i { font-style: normal; color: var(--pst-color-primary); }
-.dex-package-strip a { color: inherit; text-decoration: none; }
-.dex-package-strip a:hover b, .dex-package-strip a:focus-visible b { text-decoration: underline; }
-.dex-package-strip b span { color: var(--pst-color-primary); font-size: .75em; }
-.dex-package-strip [aria-current] b { color: var(--pst-color-primary); }
 .dex-start-path .sd-card { background: var(--pst-color-info-bg); }
 .dex-start-path .sd-card-title { color: var(--pst-color-primary); }
 
@@ -177,9 +170,6 @@ body:has(.dex-landing-hero) #build-your-first-learning-loop > h2 { margin-top: 3
   .dex-skill-showcase video { aspect-ratio: 16 / 9; }
   .dex-landing-hero { padding: 1.4rem; }
   .dex-hero-actions { align-items: stretch; }
-  .dex-package-strip { flex-direction: column; align-items: flex-start; gap: .15rem; font-size: .75rem; }
-  .dex-package-strip b { display: inline; margin-right: .45rem; font-size: .85rem; }
-  .dex-package-strip i { transform: rotate(90deg); }
 }
 @media (max-width: 575px) { .bd-article h1 { font-size: 2rem; } }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
