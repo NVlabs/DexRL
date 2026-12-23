@@ -3,6 +3,7 @@ behavioral cloning (imitation or a regularizer toward a reference policy)."""
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 
 import torch
 import torch.nn.functional as F
@@ -17,6 +18,7 @@ from dex_rl.algos.losses.common import (
 )
 from dex_rl.core.losses import Loss
 from dex_rl.utils.distributed import DistributedContext
+from dex_rl.utils.microbatch import WHOLE_MINIBATCH_PREFIX
 
 
 def bounds_loss_fn(mu, soft_bound=1.1):
@@ -444,8 +446,21 @@ class BCLoss(Loss):
             f"teacher_{s.name}" for s in student_action_head.dist_param_specs
         )
         self.consumes = ("emb",) + self._teacher_keys + student_action_head.distribution_context_keys
+        # What a micro-batch is handed in place of its own count (whole_minibatch).
+        self._denominator_key = f"{WHOLE_MINIBATCH_PREFIX}{self.name}_denominator"
         if student_action_head.action_chunk_size > 1:
-            self.consumes += ("action_valid_mask",)
+            self.consumes += ("action_valid_mask", self._denominator_key)
+
+    def whole_minibatch(
+        self, view: Mapping[str, Tensor], idx: Tensor | slice, parts: int
+    ) -> dict[str, Tensor]:
+        """Under action chunks, the minibatch's valid-control count, pooled over the ranks and
+        divided among its ``parts`` micro-batches, whose losses the optimizer step weights
+        ``1 / parts``. Every rank calls this once per minibatch (one collective)."""
+        if self.student_head.action_chunk_size == 1:
+            return {}
+        valid = view["action_valid_mask"][idx]
+        return {self._denominator_key: pooled_valid_denominator(valid, self.dist) / parts}
 
     def compute(self, emb, **kw):
         # Pull teacher params out of kwargs by mirrored key.
@@ -456,7 +471,9 @@ class BCLoss(Loss):
 
         student_dist = self.student_head.distribution_from_context(emb, kw)
         action_valid_mask = kw.get("action_valid_mask")
-        if action_valid_mask is not None:
+        if self._denominator_key in kw:
+            valid_denominator = kw[self._denominator_key]
+        elif action_valid_mask is not None:
             valid_denominator = pooled_valid_denominator(action_valid_mask, self.dist)
 
         def reduce_chunk_loss(loss: Tensor) -> Tensor:

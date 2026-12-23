@@ -526,7 +526,8 @@ def test_critic_minibatches_take_no_value_normalizer_and_the_algorithm_has_no_ho
     import inspect
 
     from dex_rl.core.algorithm import Algorithm
-    assert "value_normalizer" not in inspect.signature(Critic.minibatches).parameters
+    for schedule in (Critic.minibatch_plan, Critic.gather_minibatch):
+        assert "value_normalizer" not in inspect.signature(schedule).parameters
     assert not hasattr(Algorithm, "_critic_minibatch_kwargs") and not hasattr(PPO, "_critic_minibatch_kwargs")
     assert "value_normalizer" in inspect.signature(Critic.prepare).parameters
 
@@ -591,10 +592,10 @@ def test_a_view_without_the_critic_input_is_a_fault_not_a_skip():
         device="cpu",
     )
     with pytest.raises(RuntimeError, match="lacks .* or has no rows"):
-        next(iter(critic.minibatches({"return": torch.zeros(8)}, {}, 1)))
+        next(iter(critic.minibatch_plan({"return": torch.zeros(8)}, 1)))
     empty = {"critic_obs": torch.zeros(0, 3), "return": torch.zeros(0)}
     with pytest.raises(RuntimeError, match="lacks .* or has no rows"):
-        next(iter(critic.minibatches(empty, {}, 1)))
+        next(iter(critic.minibatch_plan(empty, 1)))
 
 
 # --- the default critic step against a frozen copy of its inline math ---

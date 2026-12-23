@@ -11,6 +11,7 @@
     <a class="dex-action-primary" href="installation/">Install DexRL <span aria-hidden="true">→</span></a>
     <a class="dex-action-secondary" href="quickstart/">Train your first policy</a>
 
+    <a class="dex-action-text" href="https://research.nvidia.com/labs/dex-robotics/">Developed by the Dex team at NVIDIA <span aria-hidden="true">↗</span></a>
   </nav>
   <p class="dex-hero-methods">PPO <span>·</span> SAC <span>·</span> TD3 <span>·</span> DAgger <span>·</span> SAPG</p>
 </section>

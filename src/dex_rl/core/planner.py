@@ -1,8 +1,9 @@
 """Minibatch planning — WHICH samples compose each minibatch, in what order.
 
-The update loop in :meth:`Algorithm._iter_minibatches` owns the *mechanics* of a
-minibatch: the gather, the per-window RNN initial states, the ``_batch_idx`` /
-``_epoch`` bookkeeping. It does not own the *composition* decision — that is a
+The update loop (:meth:`Algorithm._iter_minibatch_plan`, then
+:meth:`Algorithm._gather_minibatch`) owns the *mechanics* of a minibatch: the
+gather, the per-window RNN initial states, the ``_batch_idx`` / ``_epoch``
+bookkeeping. It does not own the *composition* decision — that is a
 :class:`MinibatchPlanner`, which yields ``(epoch, idx)`` pairs and nothing else.
 
 Splitting the two is what lets the data plane change how a batch is composed

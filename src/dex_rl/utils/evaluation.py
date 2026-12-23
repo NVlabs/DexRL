@@ -10,6 +10,7 @@ from typing import Callable, Protocol
 import torch
 from torch import Tensor
 
+from dex_rl.core.rollout_policy import check_env_stated
 from dex_rl.core.vec_env import CameraObservationCadence, PolicyObservationCadence, VecEnv
 from dex_rl.utils.policy_runtime import PolicyRuntime
 
@@ -86,6 +87,9 @@ class EvaluationRunner:
     and recurrent state at entry, uses deterministic policy actions, and
     restores the policy's exact nested train/eval modes at exit. It never
     touches a rollout buffer, optimizer, teacher, scheduler, or normalizer.
+    The reset's info must state what the policy's blocks ask an env to state
+    (``env_stated_values``, such as an instruction vocabulary's digest), as
+    at collection.
 
     Args:
         runtime: Shared policy inference runtime.
@@ -133,6 +137,13 @@ class EvaluationRunner:
         self.camera_observation_steps = camera_observation_steps
         self.num_envs = num_envs
         self.device = torch.device(device)
+        # What the env's reset info must state for the policy to read its observations, as a
+        # rollout policy checks at collection. getattr: an inference-only policy has no blocks
+        # that ask for any.
+        env_stated_values = getattr(runtime.policy, "env_stated_values", None)
+        self._env_stated: dict[str, tuple[int, str]] = (
+            dict(env_stated_values()) if callable(env_stated_values) else {}
+        )
 
     def run(
         self,
@@ -165,7 +176,8 @@ class EvaluationRunner:
         """
         self._validate_limits(num_episodes, max_env_steps, should_continue)
         started = time.perf_counter()
-        obs, _ = self.env.reset()
+        obs, info = self.env.reset()
+        check_env_stated(self._env_stated, info)
         episode_return = torch.zeros(self.num_envs, device=self.device)
         episode_length = torch.zeros(self.num_envs, device=self.device)
         returns: list[float] = []

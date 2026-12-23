@@ -21,10 +21,13 @@ to report them every caller that wanted one recomputed it from the same
 inputs, outside the loss and outside its autocast region.
 """
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Dict, Optional, Tuple
 
 import torch
 from torch import Tensor
+
+from dex_rl.utils.microbatch import WHOLE_MINIBATCH_PREFIX
 
 
 class Loss(ABC):
@@ -71,6 +74,32 @@ class Loss(ABC):
             :func:`torch.no_grad` unless they are losses in their own right,
             so reporting one costs no autograd graph.
         """
+
+    def whole_minibatch(
+        self, view: Mapping[str, Tensor], idx: Tensor | slice, parts: int
+    ) -> Dict[str, Tensor]:
+        """Before a minibatch the schedule cuts into micro-batches, outside the steps: the
+        context entries this term defines over the whole minibatch -- the count of the rows it
+        finds usable, a statistic that advances once per minibatch -- so that every micro-batch
+        is weighed as the minibatch taken whole would be. The schedule adds them to each
+        micro-batch's step inputs and from there to the loss context, where :meth:`compute`
+        reads them (the term names them in ``consumes``) in place of its own; a minibatch taken
+        whole carries none. A term that is a mean over rows returns ``{}``.
+
+        The policy's schedule calls this. The asymmetric critic's hands its micro-batches
+        nothing, so a term of the critic's registry that overrides this is refused under
+        ``critic.micro_batch_size`` (``Algorithm._check_micro_batches``).
+
+        Args:
+            view: The update's training view, a column per name.
+            idx: The minibatch's samples in ``view``.
+            parts: The equal micro-batches the minibatch is cut into; each one's loss is
+                weighted ``1 / parts`` by the optimizer step.
+
+        Returns:
+            The entries, keyed under :data:`~dex_rl.utils.microbatch.WHOLE_MINIBATCH_PREFIX`.
+        """
+        return {}
 
     def __repr__(self) -> str:
         return (f"{self.__class__.__name__}(name={self.name!r}, "
@@ -139,6 +168,57 @@ class LossRegistry:
         for loss in self._losses.values():
             lines.append(f"  {loss.name}  ({type(loss).__name__})  weight={loss.weight}")
         return "\n".join(lines)
+
+    def whole_minibatch(
+        self, apply_at: str, view: Mapping[str, Tensor], idx: Tensor | slice, parts: int
+    ) -> Dict[str, Tensor]:
+        """The context entries the enabled ``apply_at`` terms define over the whole minibatch
+        ``idx`` of ``view``, which the schedule cuts into ``parts`` micro-batches
+        (:meth:`Loss.whole_minibatch`), merged.
+
+        Raises:
+            ValueError: if a term keys an entry outside
+                :data:`~dex_rl.utils.microbatch.WHOLE_MINIBATCH_PREFIX`: the schedule forwards
+                that prefix to the loss context, so the entry would never reach the term. Or
+                if two terms hand the same key: each reads its entry from the loss context in
+                place of its own count or statistic, so one would be weighed by the other's.
+        """
+        handed: Dict[str, Tensor] = {}
+        handed_by: Dict[str, str] = {}
+        for loss in self._losses.values():
+            if not loss.enabled or loss.apply_at != apply_at:
+                continue
+            entries = loss.whole_minibatch(view, idx, parts)
+            stray = sorted(key for key in entries if not key.startswith(WHOLE_MINIBATCH_PREFIX))
+            if stray:
+                raise ValueError(
+                    f"{type(loss).__name__} {loss.name!r} hands its micro-batches {stray}, "
+                    f"outside the prefix {WHOLE_MINIBATCH_PREFIX!r} the schedule forwards to "
+                    f"the loss context."
+                )
+            for key in entries:
+                if key in handed_by:
+                    raise ValueError(
+                        f"{type(loss).__name__} {loss.name!r} hands its micro-batches {key!r}, "
+                        f"already handed by {handed_by[key]!r}. The terms' whole-minibatch "
+                        f"entries share one loss context."
+                    )
+                handed_by[key] = loss.name
+            handed.update(entries)
+        return handed
+
+    def whole_minibatch_terms(self, apply_at: str) -> list[Loss]:
+        """The enabled ``apply_at`` terms whose class overrides :meth:`Loss.whole_minibatch`:
+        those :meth:`whole_minibatch` would ask for entries. Read off the class and not by
+        calling the hook, so a schedule that hands its micro-batches nothing can refuse such a
+        term at its bind, before a view exists and whatever the term would return for it."""
+        return [
+            loss
+            for loss in self._losses.values()
+            if loss.enabled
+            and loss.apply_at == apply_at
+            and type(loss).whole_minibatch is not Loss.whole_minibatch
+        ]
 
     def compute_all(
         self,

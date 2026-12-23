@@ -525,6 +525,50 @@ a *Superseded by* line binding nothing; its text is in this file's history.
   key takes the dataclass default.
   binds: `src/dex_rl/algos/ppo/config.py`, `src/dex_rl/core/algorithm.py`
 
+- **micro_batch_size bounds a gradient step's memory without changing the step.** An update block's optional `micro_batch_size` cuts each minibatch into equal parts of whole sequences whose gradients accumulate before the one optimizer step, because a minibatch's forward and backward pass can be larger than a GPU holds while the update must stay the whole minibatch's.
+  Optional on both update blocks (`None`: the minibatch in one forward), in `minibatch_size`'s
+  unit and dividing it. The on-policy schedule (`Algorithm._policy_epochs` / `_critic_epochs`)
+  gathers and runs a minibatch's steps once per micro-batch inside the minibatch's one
+  `run_gradient_step` block, under `StepRunner.minibatch_part(part, parts)`; every
+  `OptimizerStep` run there (the policy's, the exploration predictor's, the critic's) weights
+  its loss `1 / parts`, accumulates the gradient and steps after the last part, the earlier
+  parts' backwards kept rank-local (`DistributedContext.gradient_sync`, DDP's `no_sync`).
+  Every quantity that is defined over the whole minibatch is computed once, before the
+  minibatch is split, and handed to its parts: the schedule computes it on the host from the
+  update's view and adds it to each part's step inputs under `WHOLE_MINIBATCH_PREFIX`
+  (`Algorithm._whole_minibatch_inputs`, called only for a minibatch that is cut, so a
+  minibatch taken whole runs as before). The observation statistics advance over the whole
+  minibatch before its first forward, a part's rows at a time: the same statistics for
+  finite rows, while a row that is not finite leaves out its part's rows where the minibatch
+  taken whole leaves out all of it (`RunningNorm.update` judges each call's rows, and
+  `normalizer_skipped_batches` then counts parts). A masked mean (`AuxLoss`, `BCLoss` under action chunks)
+  divides by the minibatch's usable count pooled over the ranks, and `AuxLoss`'s running
+  target statistics advance once over all of it (`Loss.whole_minibatch`; the registry
+  refuses two terms that hand one entry key). The policy's schedule asks its terms; the
+  critic's hands its micro-batches nothing, its terms being means over rows, so a term of
+  the critic's registry that overrides the hook is refused at the bind under
+  `critic.micro_batch_size`, read off the term's class.
+  `normalization.advantage.scope: minibatch` standardizes by the planned minibatch's moments,
+  pooled across its rows. The exploration predictor's keep-mask is drawn once for the minibatch
+  and its mean taken over the rows kept in all of it (`IntrinsicRewardModule.whole_minibatch`).
+  The pre-step distribution params are written back per part, and the minibatch reports the
+  mean of its parts' metrics (`utils/microbatch.py`). `tests/test_micro_batches.py` pins the
+  parameters after each of these against the whole-minibatch update. What a forward computes
+  over the rows it is given stays each part's: batch statistics inside a module (a train-mode
+  BatchNorm) or a loss (the policy's `explained_variance`
+  metric), a draw made inside a forward (dropout), and `BCLoss`'s inverse-variance weights,
+  read off the first row, which its contract holds constant across the batch. Refused at
+  the bind: a batch whose shorter last minibatch the micro-batch does not cut,
+  `compile_mode` / `cuda_graph` (a compiled or recorded step's gradient is one replay's
+  output), an fp16 GradScaler on the block's own step, SAPG (its planner absorbs the batch's
+  tail into the last minibatch), and the decoupled surrogate's `behave_weight_threshold` (the
+  rows its hard mask keeps, and so their count, are decided inside each forward). Refused at
+  construction: the policy's `micro_batch_size` on several ranks beside a `static_graph` DDP
+  wrap of the policy (`algo_cfg.warmup`, DAgger's `cuda_graph`), whose first backward after
+  each wrap must synchronize; a membership change that grows a one-rank cohort into that
+  case is refused the same way (`validate_membership_change`).
+  binds: `src/dex_rl/algos/ppo/config.py`, `src/dex_rl/core/algorithm.py`, `src/dex_rl/core/optimizer_step.py`, `src/dex_rl/core/step_runner.py`, `src/dex_rl/core/losses.py`, `src/dex_rl/utils/microbatch.py`, `src/dex_rl/utils/distributed.py`, `src/dex_rl/algos/losses/common.py`, `src/dex_rl/algos/losses/policy.py`, `src/dex_rl/algos/ppo/algo.py`, `src/dex_rl/algos/dagger/algo.py`, `src/dex_rl/algos/exploration/base.py`, `src/dex_rl/algos/exploration/rnd.py`, `src/dex_rl/models/critics/critic.py`, `tests/test_micro_batches.py`
+
 - **build_loss_context forward pass pattern.** PPO and DAgger build the policy loss context by saving rollout state, running the full graph with the stored action, restoring state and adding aux targets explicitly, because the rollout's recurrent state must survive the learner's forward.
   **`build_loss_context` forward pass pattern** — PPO and DAgger both use (inside their
   `@optimizer_step("policy", ...)` context builder, `build_policy_context`; the observation
@@ -1258,11 +1302,12 @@ a *Superseded by* line binding nothing; its text is in this file's history.
   extrinsic block that needs a bound uses `return_std` with `g_max`.
   binds: `src/dex_rl/utils/reward_norm.py`, `src/dex_rl/utils/running_norm.py`
 
-- **Minibatch composition is a MinibatchPlanner.** `Algorithm._iter_minibatches` owns minibatch mechanics and a `MinibatchPlanner` selected by `algo_cfg.planner` owns composition, because which samples and in what order is a policy that varies independently of the gather.
+- **Minibatch composition is a MinibatchPlanner.** `Algorithm._iter_minibatch_plan` and `_gather_minibatch` own minibatch mechanics and a `MinibatchPlanner` selected by `algo_cfg.planner` owns composition, because which samples and in what order is a policy that varies independently of the gather.
   **Minibatch composition is a `MinibatchPlanner`, selected by `algo_cfg.planner`.**
-  `Algorithm._iter_minibatches` owns the *mechanics* of a minibatch — the gather, the
-  per-window RNN initials, `_batch_idx` / `_epoch` — and delegates *composition* (which
-  samples, in what order) to a `dex_rl.core.planner.MinibatchPlanner`, which yields
+  `Algorithm._iter_minibatch_plan` and `_gather_minibatch` own the *mechanics* of a
+  minibatch — the gather, the per-window RNN initials, `_batch_idx` / `_epoch` — and
+  delegate *composition* (which samples, in what order) to a
+  `dex_rl.core.planner.MinibatchPlanner`, which yields
   `(epoch, idx)` pairs and nothing else. This is the data plane's Plane 2: dex_scale's
   Plane 1 decides which slots reach the learner; the planner decides how they are cut
   into minibatches. The two are decoupled — dex_scale only hands over a batch.
@@ -1616,9 +1661,10 @@ a *Superseded by* line binding nothing; its text is in this file's history.
   `task_overrides` cannot reproduce a per-worker engine. `--resume` requires the checkpoint's
   recorded `dex_rl_exp.yaml` (a relocated checkpoint fails loud) and prints what it adopted. A
   misspelled bare dex-rl key takes the task route and fails in the task parser after Kit starts
-  (before this, at config load). `renderer=rtx` is Isaac Lab's auto placeholder that only its
-  `launch_simulation` scan resolves; on this path name the renderer (`isaacsim_rtx`,
-  `newton_renderer`). Everything Isaac Lab-specific lives in
+  (before this, at config load). Standalone train and play apply Isaac Lab's public
+  `validate_launch` to the finalized env config before `gym.make`, so launcher viewer
+  selections and automatic physics/renderer choices reach the constructed simulation.
+  Other hosts own their runtime preparation. Everything Isaac Lab-specific lives in
   `utils/env.py`; `config.py` and `utils/launch.py` know nothing about engines or renderers. Joint
   and body ordering is the task cfg's (`ArticulationCfg.joint_ordering` / `body_ordering`, resolved
   by Isaac Lab) and travels like any env attribute: `env.robot.joint_ordering=physx` (direct envs)
@@ -1910,6 +1956,91 @@ a *Superseded by* line binding nothing; its text is in this file's history.
     switch on any algorithm: `TrainingRunConfig` rejects the key at construction like any unknown key,
     overrides included; off is each part's `enabled: false`.
   binds: `src/dex_rl/utils/image_augmentation.py`, `src/dex_rl/__init__.py`, `src/dex_rl/core/rollout_policy.py`, `src/dex_rl/utils/env.py`
+
+- **Foveated PPO trains the motor action by PPO and the gaze by cloning.** `foveated_ppo` is PPO on a `[motor | gaze]` action whose head scores the motor dims alone, with the gaze's mean regressed onto the env's teacher label and its scale onto a stated one, because a gaze cloned toward a narrow teacher distribution would dominate the likelihood ratio and the policy gradient would train the look instead of the reach.
+  `src/dex_rl/algos/foveated_ppo/`: `FoveatedPPO(PPO)`, registered in the `ppo` config family,
+  adds one config key, `algo_cfg.gaze_bc: {weight, scale}` (both required, no other key), and
+  one loss, `GazeBCLoss`: the Euclidean distance of the executed gaze's mean to the label
+  plus the smooth-L1 gap of its scale to `gaze_bc.scale`, averaged over the gaze dims, over
+  the samples whose label is valid, pooled across ranks; a micro-batch divides by its whole
+  minibatch's count of them (`Loss.whole_minibatch`). The action head must be a
+  `MotorGazeGaussianActionHeadBlock`
+  (`gaze_action_dim` trailing dims; diagonal sigma, no squash, and a trained sigma:
+  `sigma_mode: fixed` is refused, since the gaze's scale could not follow `gaze_bc.scale`),
+  whose `log_prob`, `entropy` and KL sum the motor dims alone, so PPO's surrogate, entropy
+  bonus and KL threshold are the motor's. The shared KL asks the head only under a
+  valid-controls mask, which a decision of one control does not carry, so
+  `FoveatedPPO._compute_kl` asks the head for that decision itself. The gaze rows of its mean layer start at zero, so the untrained gaze holds still;
+  a network-level `weight_init` re-initialises them with the rest of the layer. A decision of several controls moves the gaze once, with its first control: the
+  head zeroes the later controls' gaze in `action` and `mode` and must wire `mode` to the
+  bus key `mode` in `predict_outputs`, which a deterministic rollout executes, and the loss reads the first control's parameters
+  (`executed_gaze_params`).
+  The label is the env's, per step, in `info["aux_info"]`: `gaze_teacher_action`
+  (num_envs, gaze_action_dim) and `gaze_teacher_valid` (num_envs, 1); a label that is not
+  valid gives neither loss nor gradient, whatever it holds. An info describes the
+  state the next decision is taken in, so `GazeTeacherRolloutPolicy` keeps it at
+  `observe_step` and writes it with that decision's record; a collector that passes no info
+  is refused. The rollout policy is the stock PPO one rebuilt with its discount and decision
+  geometry, so a host that collects in another process assembles it through
+  `assemble_foveated_rollout_policy`. The rebuild carries no observation transform, so a
+  non-empty `algo_cfg.vision_obs_keys` is refused.
+  binds: `src/dex_rl/algos/foveated_ppo/`, `src/dex_rl/nn/blocks/action_heads/motor_gaze_gaussian.py`, `configs/blocks/action_heads/motor_gaze_gaussian.yaml`, `tests/test_foveated_ppo.py`
+
+- **A run's instructions are a table of frozen token features.** A policy reads its instruction as the row of a table that a frozen text encoder filled once and a cache keeps, addressed by a binary code in the observation, because a finite vocabulary needs no language model in the training loop and a row index stored per step does not grow with the instruction's length.
+  `src/dex_rl/nn/text/instruction_table.py` encodes a vocabulary once
+  (`load_instruction_tokens`), keeps the token positions some instruction fills, in bfloat16,
+  and caches the table under a key of the instructions, the encoder checkpoint, its pinned
+  revision, `max_tokens` and the table recipe; a file lock makes the ranks of a distributed
+  run encode it once. `InstructionTokensBlock` holds the table as buffers, projects it to
+  `width` (the projection is its only trained part) and gives each sample its row. The
+  observation carries the row as `INSTRUCTION_CODE_BITS` binary digits, each 0.0 or 1.0,
+  since a policy's observations are clipped to a few units, which a row written as one number
+  would not survive. The digits must reach the block exactly as the env wrote them:
+  `decode_instruction_code` reads each by its side of a half, and a digit set in most rows
+  whitens to below it and reads as another row. So the code is never normalized: the block
+  declares its `code` input in `unnormalized_inputs`, and `ComposedPolicy.set_obs_normalizer`,
+  through which an algorithm's construction, a rollout policy's assembly and a checkpoint's
+  load all attach the policy's observation normalizer, refuses one that tracks the
+  observation key wired to such an input, naming the block, the key and
+  `normalization.obs.ignore_keys`. Such an input must be wired to an observation key
+  itself: behind a block that copies the observation to another bus key, the refusal would
+  not see the key the normalizer tracks.
+  The encoder is the Cosmos 3 Edge text backbone (`src/dex_rl/nn/text/cosmos_edge.py`,
+  loaded without the checkpoint's vision and generation weights); `transformers`,
+  `accelerate` and `filelock` are the `language` extra: `transformers` is imported only when
+  a table is encoded, with `accelerate`, which its load onto the encoding device needs, and
+  `filelock` whenever one is loaded, so a cached table needs `filelock` alone and every other
+  dex-rl path none of them.
+  The vocabulary reaches dex-rl as a file: `instructions_path` names a JSON list of strings
+  by `pkg:<package>/<relpath>` or an absolute path, so the consumer that owns the task's
+  instructions checks the list in and dex-rl imports nothing of it. The block saves the
+  vocabulary's digest (`vocabulary_id`) with its features and refuses a checkpoint of
+  another vocabulary, and one that holds `features` or `padding` without the digest, which
+  a block's non-strict `checkpoint:` load would otherwise serve as this vocabulary's rows;
+  an env states the digest of the vocabulary its indices count under
+  `instruction_vocabulary_digest`, int64 (num_envs, 1), in its first step info, and
+  `RolloutPolicy.observe_step` refuses a mismatch in any env's row whatever algorithm
+  collects; a DAgger rollout policy hands the info to its teacher's rollout policy too, and
+  `EvaluationRunner.run` checks its reset's info the same way (`check_env_stated`), so
+  evaluation and play are refused as collection is. `dex_rl.core`
+  names no block, so the block declares the pairing (`env_stated_buffers`, the aux key and
+  the buffer that must equal it, opt-in as `record_outputs` is), `ComposedPolicy` resolves it
+  at construction (`env_stated_values`, refusing two blocks that declare one key) and the
+  rollout policy checks whatever keys its policy gives it. The digest is a 63-bit integer,
+  which a float does not carry, so another dtype or shape is refused by name before the
+  value is compared, and so is an info without the key or no info at all: an env that does
+  not say which vocabulary it counts cannot be checked.
+  binds: `src/dex_rl/nn/text/`, `src/dex_rl/nn/blocks/encoders/instruction_tokens.py`, `configs/blocks/encoders/instruction_tokens.yaml`, `tests/test_instruction_table.py`, `src/dex_rl/models/policies/composed.py`, `src/dex_rl/core/rollout_policy.py`, `src/dex_rl/utils/evaluation.py`
+
+- **Image and instruction tokens attend across modalities only.** `VisionLanguageFusionBlock` lets an image token attend to the instruction's tokens and a summary token, never to another image token, and likewise for the instruction, because the image encoder has already related the image tokens to each other and the fusion's work is what the instruction says about each.
+  `src/dex_rl/nn/blocks/fusion/vision_language.py`: image tokens (B, [T,] N, vision_dim)
+  are projected to `width` and given a learned position each; with the instruction's tokens
+  (already at `width`) and one summary token they pass `blocks` pre-norm attention layers
+  under the mask of `cross_modal_attention`, in which the summary reads and is read by
+  everything and padding is read by nothing. The embedding is the summary followed by
+  `spatial_channels` channels of every fused image token, so where a thing is in the image
+  survives to the policy: `width + num_tokens * spatial_channels` wide.
+  binds: `src/dex_rl/nn/blocks/fusion/vision_language.py`, `configs/blocks/fusion/vision_language_fusion.yaml`, `tests/test_vision_language_fusion.py`
 
 ## Off-policy family (SAC / TD3)
 
@@ -2878,7 +3009,7 @@ a *Superseded by* line binding nothing; its text is in this file's history.
   writes the pre-step params back to the view and steps the KL-adaptive LR (`legacy` per minibatch,
   reading the KL on the host once per minibatch because the decision is per minibatch; `standard` per
   epoch, one read, the epoch's KLs averaged in fp64); the epoch boundary is detected in that one loop.
-  `Algorithm._critic_epochs` walks `Critic.minibatches` (the critic's own epochs and minibatch size)
+  `Algorithm._critic_epochs` walks `Critic.minibatch_plan` (the critic's own epochs and minibatch size)
   the same way. The loop's bookkeeping (`_batch_idx`, `_epoch`) never enters a step (`_step_inputs`):
   the recorder refuses non-tensor inputs, and a decision on the epoch is the schedule's. The bind
   refuses under `cuda_graph` an on-policy batch that does not cut into whole minibatches (for the

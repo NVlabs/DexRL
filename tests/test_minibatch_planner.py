@@ -15,7 +15,7 @@ from dex_rl.core.planner import (
 
 pytestmark = pytest.mark.replay_buffer
 
-# ── oracle: the composition logic exactly as _iter_minibatches had it ──────
+# ── oracle: the composition logic exactly as the minibatch loop had it ─────
 
 def _legacy_plan(total, chunk, num_epochs, *, shuffle, device, can_slice):
     for ep in range(num_epochs):
@@ -308,7 +308,7 @@ def test_ppo_default_planner_follows_shuffle_data():
 # ── the loop hands the planner one metadata value per sample ──────────────
 
 def _bare_ppo(flat_view, *, seq_length, minibatch_size, planner):
-    """PPO with just enough state to drive _iter_minibatches (init bypassed)."""
+    """PPO with just enough state to plan and gather minibatches (init bypassed)."""
     from dex_rl.algos.ppo.algo import PPO
     from dex_rl.utils.distributed import DistributedContext
     ppo = PPO.__new__(PPO)
@@ -332,7 +332,7 @@ def test_loop_passes_flat_version_column_through_to_the_planner():
     ppo = _bare_ppo(flat, seq_length=1, minibatch_size=8,
                     planner=VersionStratifiedBatchSampler())
     torch.manual_seed(0)
-    batches = list(ppo._iter_minibatches())
+    batches = [ppo._gather_minibatch(epoch, idx) for epoch, idx in ppo._iter_minibatch_plan()]
     assert len(batches) == 3
     for b in batches:
         assert "_batch_idx" in b and b["_epoch"] == 0
@@ -358,7 +358,7 @@ def test_loop_reduces_seq_mode_metadata_to_one_value_per_window():
             yield 0, torch.arange(total)
 
     ppo = _bare_ppo(flat, seq_length=L, minibatch_size=8, planner=_Spy())
-    list(ppo._iter_minibatches())
+    list(ppo._iter_minibatch_plan())
     assert seen["total"] == W and seen["chunk"] == 8 // L
     assert seen["meta"]["_version"].shape == (W,)
     assert torch.equal(seen["meta"]["_version"], per_window)
@@ -416,7 +416,7 @@ def test_loop_rejects_out_of_order_epochs():
                     planner=_OutOfOrder())
     ppo.num_epochs = 2
     with pytest.raises(RuntimeError, match="in order"):
-        list(ppo._iter_minibatches())
+        list(ppo._iter_minibatch_plan())
 
 
 def test_loop_rejects_a_metadata_column_that_varies_within_a_window():
@@ -425,7 +425,7 @@ def test_loop_rejects_a_metadata_column_that_varies_within_a_window():
     flat = {"obs": torch.randn(W, L, 2), "_version": version_seq}
     ppo = _bare_ppo(flat, seq_length=L, minibatch_size=6, planner=VersionStratifiedBatchSampler())
     with pytest.raises(ValueError, match="varies within a sequence window") as failure:
-        list(ppo._iter_minibatches())
+        list(ppo._iter_minibatch_plan())
     assert "column_shape=(4, 3), planner_units=4" in str(failure.value)
     assert "first_field='obs', first_shape=(4, 3, 2)" in str(failure.value)
 
@@ -474,11 +474,11 @@ def test_an_abstract_intermediate_may_defer_the_declaration():
     assert _Concrete().covers_all_once is True
 
 
-def test_iter_minibatches_without_init_planner_names_the_fix():
+def test_minibatch_plan_without_init_planner_names_the_fix():
     from dex_rl.algos.ppo.algo import PPO
     ppo = PPO.__new__(PPO)                      # __init__ bypassed: no planner
     ppo._flat_view = {"obs": torch.zeros(4, 1)}
     ppo.seq_length = 1
     ppo.decision_seq_length = 1
     with pytest.raises(RuntimeError, match="_init_planner"):
-        next(ppo._iter_minibatches())
+        next(ppo._iter_minibatch_plan())

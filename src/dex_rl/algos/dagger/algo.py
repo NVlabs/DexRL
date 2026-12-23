@@ -64,6 +64,7 @@ from dex_rl.utils.lr_scheduler import (
     build_lr_scheduler,
 )
 from dex_rl.utils.metrics import MetricAccumulator
+from dex_rl.utils.microbatch import whole_minibatch_entries
 from dex_rl.utils.normalization import parse_normalization_cfg
 from dex_rl.utils.optim import build_optimizer, current_lr, restore_optimizer_state, set_lr
 from dex_rl.utils.returns import compute_gae, normalize_advantages, normalize_value_targets
@@ -422,6 +423,7 @@ class DAgger(Algorithm):
         self.lr = float(self._opt_cfg["lr"])
         self.max_grad_norm = cfg["max_grad_norm"]
         self.minibatch_size    = cfg["minibatch_size"]
+        self.micro_batch_size  = cfg["micro_batch_size"]
         self.num_epochs   = cfg["num_epochs"]
         self.num_envs      = cfg["num_envs"]
         self.device        = cfg["device"]
@@ -937,6 +939,7 @@ class DAgger(Algorithm):
         """
         batch = self._prepare_batch(batch)
         ctx = self.build_loss_context(batch, self._build_bus(batch))
+        ctx.update(whole_minibatch_entries(batch))
         if self._use_ppo:
             ctx["kl_snap"] = self._snapshot_kl(batch, ctx["emb"], ctx)
         return ctx

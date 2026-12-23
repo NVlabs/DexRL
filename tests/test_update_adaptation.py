@@ -110,13 +110,14 @@ def test_critic_version_planner_receives_window_metadata(
         "value": torch.zeros(shape),
         "_version": versions.expand(shape),
     }
-    batches = list(critic.minibatches(view, None, seq_length))
-    assert {batch["_epoch"] for batch in batches} == {0, 1}
+    plan = list(critic.minibatch_plan(view, seq_length))
+    batches = [critic.gather_minibatch(view, None, idx) for _, idx in plan]
+    assert {epoch for epoch, _ in plan} == {0, 1}
     assert sum(batch["value"].numel() for batch in batches) == 2 * view["value"].numel()
     if seq_length > 1:
         view["_version"] = torch.tensor([[0, 1]]).expand(4, 2)
         with pytest.raises(ValueError, match="metadata.*varies"):
-            list(critic.minibatches(view, None, seq_length))
+            list(critic.minibatch_plan(view, seq_length))
 
 
 def test_critic_precision_can_override_actor_precision() -> None:

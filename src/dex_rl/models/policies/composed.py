@@ -28,6 +28,7 @@ from dex_rl.nn import blocks  # noqa: F401  — trigger block registration
 from dex_rl.nn.blocks.action_heads.base import ActionHeadBlock
 from dex_rl.nn.blocks.heads.base import HeadBlock
 from dex_rl.utils.bus_shapes import infer_predict_bus_specs
+from dex_rl.utils.running_norm import RunningNormDict
 from dex_rl.utils.weight_init import DEFAULT_WEIGHT_INIT, apply_weight_init, validate_weight_init
 from neural_blocks import BlockGraph, BlockGraphConfig
 from neural_blocks.core.block import Block as NNBlock
@@ -82,6 +83,14 @@ class ComposedPolicy(Policy):
         }
         self.obs_keys = list(self.obs_specs.keys())
         self._bus_validated = False  # obs-key check runs once (keys are fixed)
+        # An input read as the env wrote it is the observation itself: behind a block that
+        # copies it to another bus key, ``set_obs_normalizer`` would not see the key the
+        # normalizer tracks.
+        for key, reader in self._unnormalized_inputs.items():
+            if key not in self.obs_specs:
+                raise ValueError(
+                    f"{reader} as the env wrote it, so it must be wired to an observation "
+                    f"(obs_specs: {sorted(self.obs_specs)}), not to the bus key {key!r}")
 
         head = self.action_head
         if head is not None and isinstance(head.predict_outputs, dict):
@@ -189,6 +198,23 @@ class ComposedPolicy(Policy):
     def predict(self, obs: Dict[str, Tensor]) -> Dict[str, Tensor]:
         """Prepares and normalizes obs, then runs the graph predict."""
         return self._graph.predict(self._build_bus(obs))
+
+    def set_obs_normalizer(self, normalizer: RunningNormDict) -> None:
+        """Attach the obs normalizer, as :meth:`Policy.set_obs_normalizer` does.
+
+        Raises:
+            ValueError: ``normalizer`` tracks an observation key that a block reads as the env
+                wrote it (the block's ``unnormalized_inputs``): whitened, the block would
+                read another value without a word. The key belongs in
+                ``normalization.obs.ignore_keys``.
+        """
+        for key, reader in self._unnormalized_inputs.items():
+            if key in normalizer.norms:
+                raise ValueError(
+                    f"{reader} from the observation {key!r} as the env wrote it, but the "
+                    f"observation normalizer tracks {key!r}: list it in "
+                    f"normalization.obs.ignore_keys")
+        super().set_obs_normalizer(normalizer)
 
     # ------------------------------------------------------------------
     # Recurrence
@@ -298,6 +324,15 @@ class ComposedPolicy(Policy):
             return ()
         return tuple(s.name for s in head.dist_param_specs)
 
+    def env_stated_values(self) -> Dict[str, Tuple[int, str]]:
+        """What an env's first info must state for this policy to read its observations:
+        each aux key with the int64 value a block holds for it and a phrase naming that
+        block (class attr ``env_stated_buffers`` = aux key -> buffer name). The rollout
+        policy checks the env's first info against them and keeps the keys out of the
+        buffer. Used by InstructionTokensBlock for the digest of the vocabulary its rows
+        are. Fixed once the graph is built: resolved in :meth:`_validate_graph`."""
+        return self._env_stated
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -339,6 +374,34 @@ class ComposedPolicy(Policy):
         # off-policy actor) is legal, and two writers are refused by name.
         value_head = one_block(self.blocks, VALUE_KEY, owner=type(self).__name__, optional=True)
         object.__setattr__(self, "_value_head", None if value_head is None else value_head[1])
+
+        # The bus keys a block must be handed as the env wrote them: what its
+        # ``unnormalized_inputs`` (input NAMES, opt-in) are wired to,
+        # in training and at rollout. ``set_obs_normalizer`` refuses a normalizer of one.
+        unnormalized: Dict[str, str] = {}
+        for name, block in self.blocks.items():
+            for port in getattr(block, "unnormalized_inputs", ()):
+                reader = f"policy block {name!r} ({type(block).__name__}) reads its {port!r} input"
+                for spec in (block.inputs, block.predict_inputs):
+                    if not isinstance(spec, dict) or port not in spec:
+                        raise ValueError(
+                            f"{reader} as the env wrote it, so its inputs and predict_inputs "
+                            f"must be mappings naming {port!r}; declared: {spec!r}")
+                    unnormalized[spec[port]] = reader
+        object.__setattr__(self, "_unnormalized_inputs", unnormalized)
+        # What an env's first info must state for the policy to read its observations: an aux
+        # key with the int64 a block holds for it (the block's ``env_stated_buffers``, aux key
+        # -> buffer name, opt-in) and a phrase naming that block.
+        env_stated: Dict[str, Tuple[int, str]] = {}
+        for name, block in self.blocks.items():
+            for key, buffer in getattr(block, "env_stated_buffers", {}).items():
+                holder = f"policy block {name!r} ({type(block).__name__}) holds as {buffer!r}"
+                if key in env_stated:
+                    raise ValueError(
+                        f"{holder} what the env states as {key!r}, and "
+                        f"{env_stated[key][1]} the same; at most one block may")
+                env_stated[key] = (int(getattr(block, buffer)), holder)
+        object.__setattr__(self, "_env_stated", env_stated)
 
         object.__setattr__(self, "_actor_encoder",
                            self._resolve_encoder(self._action_head, _emb_producer))

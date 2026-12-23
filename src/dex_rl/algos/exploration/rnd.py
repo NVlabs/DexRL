@@ -102,6 +102,8 @@ class RND(IntrinsicRewardModule):
     #: contract's ``Optimizer | None``).
     optimizer: torch.optim.Optimizer
     VALID_KEY = "_rnd_valid"
+    #: A micro-batch's per-row loss weights among its step inputs (:meth:`whole_minibatch`).
+    LOSS_WEIGHT_KEY = "_rnd_loss_weight"
 
     def __init__(
         self,
@@ -133,6 +135,11 @@ class RND(IntrinsicRewardModule):
         super().__init__(obs_specs, weight)
         if self.VALID_KEY in obs_specs:
             raise ValueError(f"RND observation key {self.VALID_KEY!r} is reserved for row validity")
+        if self.LOSS_WEIGHT_KEY in obs_specs:
+            raise ValueError(
+                f"RND observation key {self.LOSS_WEIGHT_KEY!r} is reserved for a micro-batch's "
+                f"loss weights"
+            )
         self._num_envs = int(num_envs)
         if not 0.0 < update_proportion <= 1.0:
             raise ValueError(
@@ -677,6 +684,35 @@ class RND(IntrinsicRewardModule):
                 "score_rollout() — there are no fresh inputs to train on.")
         return {k: v[idx] for k, v in self._train_inputs.items()}
 
+    def whole_minibatch(self, idx: Tensor | slice, parts: int) -> dict[str, Tensor]:
+        """The per-row loss weights of the minibatch at rows ``idx`` of the cached stream, for
+        its ``parts`` micro-batches: the keep-mask drawn once over all of it -- the draw the
+        step makes on a minibatch taken whole -- over the count of the rows kept in all of it,
+        divided among the micro-batches, whose losses the optimizer step weights ``1 / parts``.
+        The micro-batches' losses then sum to the minibatch's mean over its kept rows however
+        few of them one holds.
+
+        Returns:
+            ``{LOSS_WEIGHT_KEY: weights}``, one weight per row of ``idx`` (R,), zero on a row
+            that is not kept.
+        """
+        if self._train_inputs is None:
+            raise RuntimeError(
+                "RND.whole_minibatch() called without a preceding "
+                "score_rollout() — there are no fresh inputs to train on."
+            )
+        column = self._train_inputs[self.obs_keys[0]]
+        # How many rows ``idx`` takes; a slice's count is its range over the column's length.
+        rows = idx.numel() if isinstance(idx, Tensor) else len(range(*idx.indices(len(column))))
+        valid = self._train_inputs.get(self.VALID_KEY)  # absent when every row is valid
+        # The step's own draw (_keep_mask), so that a cut minibatch keeps the rows the whole
+        # one would. It reads a per-row tensor's shape and device alone, and no loss row
+        # exists before the forward: an empty one of the minibatch's rows stands in.
+        mask = self._keep_mask(
+            torch.empty(rows, device=column.device), None if valid is None else valid[idx]
+        )
+        return {self.LOSS_WEIGHT_KEY: mask / (torch.clamp(mask.sum(), min=1.0) / parts)}
+
     def train_step(self, rows: dict[str, Tensor]) -> dict[str, Tensor]:
         """One predictor step on ``rows`` (:meth:`train_rows`) through the module's bound optimizer
         step -- ``rnd_opt_step`` (:meth:`predictor_loss`), the body the off-policy path steps too, so
@@ -691,15 +727,10 @@ class RND(IntrinsicRewardModule):
         metrics, _ = self.rnd_opt_step(rows)
         return metrics
 
-    def _predictor_loss(self, normed_flat: dict[str, Tensor], *,
-                        valid: Tensor | None = None) -> tuple[Tensor, Tensor]:
-        """The predictor's masked loss on whitened flat rows, and the target's
-        embedding of them (frozen, so a caller scoring the same rows need not
-        recompute it)."""
-        with torch.no_grad():
-            t_emb = self.target(dict(normed_flat))[self._out_key]
-        p_emb = self.net(dict(normed_flat))[self._out_key]
-        per_sample = (t_emb - p_emb).pow(2).mean(dim=-1)
+    def _keep_mask(self, per_sample: Tensor, valid: Tensor | None) -> Tensor:
+        """The loss rows a minibatch keeps, one 0/1 float per row of ``per_sample`` (R,), read
+        for its shape and device alone: the Bernoulli keep-mask, and none of the rows ``valid``
+        (R,) excludes."""
         # Bernoulli keep-mask on loss rows (redrawn per minibatch): holds the
         # predictor's effective batch constant as env count scales, so novelty
         # doesn't decay faster than the policy can exploit it.
@@ -707,17 +738,41 @@ class RND(IntrinsicRewardModule):
             # Every row kept: the mask is the constant one and only the draw is skipped -- a
             # ``torch.rand`` on a module-owned generator cannot be traced (Dynamo breaks the
             # compiled graph at it), so the predictor step only compiles through here when the
-            # mask is a constant. The arithmetic below stays shared: ``per_sample.mean()`` is not
-            # it on CUDA (torch multiplies by the reciprocal there, an ulp off the division for a
-            # non-power-of-two batch) nor on an empty batch (NaN, where the clamp gives 0).
+            # mask is a constant. The arithmetic of the loss stays shared: ``per_sample.mean()``
+            # is not it on CUDA (torch multiplies by the reciprocal there, an ulp off the division
+            # for a non-power-of-two batch) nor on an empty batch (NaN, where the clamp gives 0).
             mask = torch.ones_like(per_sample)
         else:
             mask = (torch.rand(per_sample.shape, generator=self._mask_rng,
                                device=per_sample.device)
                     < self.update_proportion).float()
-        # sum/max(count, 1) keeps it a mean over kept rows.
         if valid is not None:
             mask = torch.where(valid, mask, 0.0)
+        return mask
+
+    def _predictor_loss(
+        self,
+        normed_flat: dict[str, Tensor],
+        *,
+        valid: Tensor | None = None,
+        weight: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """The predictor's masked loss on whitened flat rows, and the target's
+        embedding of them (frozen, so a caller scoring the same rows need not
+        recompute it). ``weight`` (R,) is a micro-batch's: its rows of the keep-mask over the
+        kept-row count of its whole minibatch (:meth:`whole_minibatch`), in place of a mask and
+        a count of its own."""
+        with torch.no_grad():
+            t_emb = self.target(dict(normed_flat))[self._out_key]
+        p_emb = self.net(dict(normed_flat))[self._out_key]
+        per_sample = (t_emb - p_emb).pow(2).mean(dim=-1)
+        if weight is not None:
+            if valid is not None:
+                per_sample = torch.where(valid, per_sample, 0.0)
+            return (per_sample * weight).sum(), t_emb
+        mask = self._keep_mask(per_sample, valid)
+        # sum/max(count, 1) keeps it a mean over kept rows.
+        if valid is not None:
             per_sample = torch.where(valid, per_sample, 0.0)
         loss = (per_sample * mask).sum() / torch.clamp(mask.sum(), min=1.0)
         return loss, t_emb
@@ -791,7 +846,9 @@ class RND(IntrinsicRewardModule):
             valid = None if valid is None else valid.reshape(-1)
             flat = self._masked_inputs(flat, valid)
             normed = self.obs_normalizer.normalize(flat)
-            loss, target_emb = self._predictor_loss(normed, valid=valid)
+            loss, target_emb = self._predictor_loss(
+                normed, valid=valid, weight=obs.get(self.LOSS_WEIGHT_KEY)
+            )
         return (
             loss,
             {"rnd_predictor_loss": loss.detach()},

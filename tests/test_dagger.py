@@ -894,7 +894,7 @@ class TestBCAuxHeads:
 
 # ==================================================================
 # DAgger with recurrent (LSTM) student — guards the regression where
-# DAgger._iter_minibatches transposed _rnn_* initials and
+# DAgger's minibatch loop transposed _rnn_* initials and
 # Algorithm._set_policy_rnn_state permuted them again. The double
 # transpose put the LSTM hidden in (B, layers, U) order; the
 # done-mask broadcast then exploded the shape into (B, B, U) and
@@ -1053,7 +1053,7 @@ class TestDAggerRecurrent:
     def test_critic_with_lstm_update_does_not_crash(self):
         """DAgger + LSTM critic forward through ``critic.update``.
 
-        Pins the critic path: ``_iter_minibatches`` over
+        Pins the critic path: ``Critic.gather_minibatch`` over
         ``rnn_initials`` then ``set_state`` directly. critic
         uses a different state-set route than the policy LSTM, so a
         regression in either path is caught independently.

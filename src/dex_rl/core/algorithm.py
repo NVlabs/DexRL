@@ -37,9 +37,16 @@ from dex_rl.core.types import (
     rnn_state_key,
     validate_window_mode,
 )
+from dex_rl.utils.amp import needs_grad_scaler
 from dex_rl.utils.checkpoint import TrackedCheckpoint
 from dex_rl.utils.distributed import distributed_phase
 from dex_rl.utils.metrics import MetricAccumulator
+from dex_rl.utils.microbatch import (
+    check_micro_batches_cut,
+    merge_part_metrics,
+    micro_batch_samples,
+    split_minibatch,
+)
 from dex_rl.utils.optim import restore_optimizer_state
 from dex_rl.utils.running_norm import (
     advance_obs_stats,
@@ -140,6 +147,9 @@ class Algorithm(ABC):
     #: The bound ``@optimizer_step`` objects by name (:meth:`_bind_optimizer_steps`).
     optimizer_steps: Dict[str, OptimizerStep]
     _planner_metadata: dict[str, Tensor] | None = None
+    #: Samples per forward of the policy's gradient step (``algo_cfg.micro_batch_size``), read by
+    #: the on-policy schedule; ``None`` for an algorithm whose config has no such knob.
+    micro_batch_size: int | None = None
 
     #: Sampling strategy from ``algo_cfg.replay``. Window consumers declare
     #: theirs at construction; whole-horizon consumers choose the default
@@ -371,6 +381,7 @@ class Algorithm(ABC):
             cfg = self.distributed_config(record["attr_name"])
             cfg.shard_strategy = self.shard_strategy
             cfg.validate_membership_change()
+            self._refuse_static_graph_micro_batches(record["attr_name"], cfg, world_size)
         if self.reward_normalizer.mode == "return_std":
             raise ValueError("Elastic return_std needs explicit per-stream accumulator migration")
         if self.exploration is not None:
@@ -800,6 +811,63 @@ class Algorithm(ABC):
             and self.step_runner.records
         ):
             self._refuse_shorter_last_minibatch(buffer)
+        if self.consumer_granularity == "slot":
+            self._check_micro_batches(buffer)
+
+    def _check_micro_batches(self, buffer: "Buffer") -> None:
+        """Micro-batches (``micro_batch_size`` on the policy's or the critic's block) must cut
+        every minibatch of the update into equal parts, the shorter last one included, and need
+        steps that run as written and take their own optimizer step: a compiled or recorded step
+        and an fp16 GradScaler each hold one backward's gradient. The critic's need loss terms
+        that are means over rows, its schedule handing a micro-batch nothing of the whole
+        minibatch's."""
+        owners = [("algo_cfg", self)]
+        if self.critic is not None:
+            owners.append(("critic", self.critic))
+        # Whether the block's step runs under a GradScaler is read off the owner's resolved
+        # autocast, as the owner builds its scaler: the optimizer steps are bound after the buffer
+        # when the constructor takes one, so the runner's list is empty here on that route.
+        blocks = [
+            (where, owner.minibatch_size, owner.micro_batch_size,
+             owner.amp and needs_grad_scaler(owner.amp_dtype))
+            for where, owner in owners if owner.micro_batch_size is not None
+        ]
+        if not blocks:
+            return
+        samples = buffer.batch_slots * (buffer.T // self.decision_seq_length)
+        for where, minibatch, micro, scaled in blocks:
+            micro_samples = micro_batch_samples(
+                micro, minibatch_size=minibatch, seq_length=self.decision_seq_length, where=where)
+            if not self.step_runner.eager:
+                raise ValueError(
+                    f"{where}.micro_batch_size with algo_cfg.compile_mode or cuda_graph: a compiled "
+                    f"or recorded step's gradient is one replay's output, and micro-batches "
+                    f"accumulate it over several. Leave both off, or drop micro_batch_size.")
+            if scaled:
+                raise ValueError(
+                    f"{where}.micro_batch_size with {where}.amp on and algo_cfg.amp_dtype fp16: the "
+                    f"step's GradScaler unscales one backward's gradient, and micro-batches "
+                    f"accumulate it over several. Use algo_cfg.amp_dtype bf16, turn {where}.amp "
+                    f"off, or drop {where}.micro_batch_size.")
+            check_micro_batches_cut(
+                samples, minibatch_samples=max(minibatch // self.decision_seq_length, 1),
+                micro_samples=micro_samples, where=where)
+        if self.critic is not None and self.critic.micro_batch_size is not None:
+            # The critic's schedule hands its micro-batches nothing (_critic_epochs), which is
+            # the whole minibatch's update only while every term its step sums is a mean over
+            # rows: a term that defines a count or a statistic over the whole minibatch would
+            # take each part's instead, a different update that raises nowhere.
+            defined_whole = [
+                f"{type(loss).__name__} {loss.name!r}"
+                for loss in self.critic.losses.whole_minibatch_terms("critic")
+            ]
+            if defined_whole:
+                raise ValueError(
+                    f"critic.micro_batch_size with {', '.join(defined_whole)} among the critic's "
+                    f"loss terms: such a term defines entries over the whole minibatch "
+                    f"(Loss.whole_minibatch), and the critic's schedule hands its micro-batches "
+                    f"none, so each would weigh the term by its own rows. Drop "
+                    f"critic.micro_batch_size, or make the term a mean over rows.")
 
     def _resolve_null_minibatches(self, buffer: "Buffer") -> None:
         """Resolve an explicit ``minibatch_size: null`` from the batch this rank binds.
@@ -983,6 +1051,7 @@ class Algorithm(ABC):
             self._distributed_records = []
 
         cfg = self.distributed_config(attr_name)
+        self._refuse_static_graph_micro_batches(attr_name, cfg, self.dist.world_size)
         cfg.shard_strategy = getattr(self, "shard_strategy", "ddp")
         active_set = self._apply_distributed_freeze(module, cfg, self._current_update_count())
         wrapped = self.dist.wrap_for_training(module, cfg, name=attr_name)
@@ -995,6 +1064,28 @@ class Algorithm(ABC):
             "attr_name": attr_name,
             "active_set": active_set,
         })
+
+    def _refuse_static_graph_micro_batches(
+        self, attr_name: str, cfg: "DistributedConfig", world_size: int
+    ) -> None:
+        """Refuse the policy's micro-batches beside a static-graph DDP wrap of ``attr_name`` on
+        ``world_size`` ranks: at the wrap, and before a membership change that would grow a
+        cohort into one (on one rank nothing is wrapped, so the construction passes).
+
+        Raises:
+            ValueError: ``cfg`` wraps with ``static_graph``, ``algo_cfg.micro_batch_size`` is
+                set and ``world_size`` is more than one.
+        """
+        if not cfg.static_graph or self.micro_batch_size is None or world_size <= 1:
+            return
+        # A static-graph wrap learns its graph from the first backward after each wrap,
+        # which must be a synchronized one; a micro-batched minibatch's first is not.
+        raise ValueError(
+            f"algo_cfg.micro_batch_size with a static_graph DDP wrap of {attr_name!r} on "
+            f"{world_size} ranks: algo_cfg.warmup (and DAgger's cuda_graph) wraps "
+            f"the policy with static_graph, whose first backward after each wrap must "
+            f"synchronize, and micro-batches keep every backward but a minibatch's last on "
+            f"its rank. Drop micro_batch_size or the warmup schedule, or train on one rank.")
 
     @property
     def post_rewrap_hooks(self) -> list:
@@ -1455,36 +1546,25 @@ class Algorithm(ABC):
             self._planner_metadata = extract_planner_metadata(view, total)
         return self._planner_metadata
 
-    def _iter_minibatches(self, num_epochs: Optional[int] = None):
-        """Yield minibatches for the update: the gather, the RNN initials
-        and the index bookkeeping, across the BPTT seq-length=1 vs.
-        seq-length>1 split. Composition (which samples, what order, how many
-        epochs) is ``self.planner``'s. ``num_epochs`` overrides
-        ``self.num_epochs`` for a caller that wants fewer passes (the target
-        pre-pass takes one) and is handed to the planner unchanged.
+    def _iter_minibatch_plan(self, num_epochs: Optional[int] = None):
+        """Yield ``(epoch, idx)`` per minibatch of the update: the planner's composition, with
+        the view's samples (flat steps, or windows) each minibatch holds, before any gather
+        (:meth:`_gather_minibatch`).
 
-        Flat (``seq_length == 1``): each "sample" is one ``(T, N)`` step
-        flattened to ``(T*N,)``.  Sequence (``seq_length > 1``): each
-        sample is one ``(seq_length, *)`` window — the buffer pre-windowed
-        these in ``update()``, and we additionally yield per-window RNN
-        initial states.
+        Composition (which samples, what order, how many epochs) is ``self.planner``'s.
+        ``num_epochs`` overrides ``self.num_epochs`` for a caller that wants fewer passes (the
+        target pre-pass takes one) and is handed to the planner unchanged.
 
-        The non-shuffle flat path uses a Python ``slice`` instead of a
-        gather, which is cheaper for direct tensor indexing.  Other paths
-        always use index gather.
-
-        In the seq_length=1 flat path the buffer now exposes per-(env, step)
-        RNN initials (shape ``(T*N, layers, units)``) so a minibatch of
-        indices slices state in lockstep with obs — this is what lets
-        ``minibatch_size != num_envs`` work on recurrent policies / critics
-        without breaking the cached step-mode state. Empty dict for
-        feed-forward setups, in which case the per-batch transpose loop
-        below is a no-op.
+        Flat (``seq_length == 1``): each "sample" is one ``(T, N)`` step flattened to
+        ``(T*N,)``. Sequence (``seq_length > 1``): each sample is one ``(seq_length, *)``
+        window — the buffer pre-windowed these in ``update()``. The non-shuffle flat path
+        yields a Python ``slice`` instead of indices, which is cheaper for direct tensor
+        indexing; other paths always yield indices to gather.
         """
         planner = getattr(self, "planner", None)
         if planner is None:
             raise RuntimeError(
-                f"{type(self).__name__} reached _iter_minibatches without a "
+                f"{type(self).__name__} reached _iter_minibatch_plan without a "
                 f"planner. Call self._init_planner(cfg) in __init__ after the "
                 f"cfg parse (PPO and DAgger do), so a bad planner block fails at "
                 f"construction rather than here.")
@@ -1500,7 +1580,6 @@ class Algorithm(ABC):
                 f"the acquired batch's {decision_rows} decision rows."
             )
         chunk  = max(self.minibatch_size // self.decision_seq_length, 1) if is_seq else self.minibatch_size
-        rnn_initials = self._rnn_initials
 
         device    = next(iter(flat.values())).device
         can_slice = not self.shuffle_data and not is_seq
@@ -1533,14 +1612,32 @@ class Algorithm(ABC):
                     f"arrive in order 0..{epochs - 1}, never interleaved "
                     f"— the algorithms key their per-epoch work on the transition.")
             cur_epoch = ep
-            batch = {name: tensor[idx] for name, tensor in flat.items()}
-            if rnn_initials:
-                for k, v in rnn_initials.items():
-                    # Batch-first; permute once at _set_policy_rnn_state.
-                    batch[k] = v[idx]
-            batch["_batch_idx"] = idx
-            batch["_epoch"] = ep
-            yield batch
+            yield ep, idx
+
+    def _gather_minibatch(self, epoch: int, idx) -> Dict[str, Any]:
+        """The view's samples at ``idx`` with their RNN initials, stamped with the loop's
+        bookkeeping (``_batch_idx``, ``_epoch``).
+
+        The RNN initials are per sample on both paths — per window, and on the flat path per
+        (env, step), shape ``(T*N, layers, units)`` — so a minibatch of indices slices state in
+        lockstep with obs: this is what lets ``minibatch_size != num_envs`` work on recurrent
+        policies / critics without breaking the cached step-mode state. Empty dict for
+        feed-forward setups.
+        """
+        batch = {name: tensor[idx] for name, tensor in self._flat_view.items()}
+        for k, v in (self._rnn_initials or {}).items():
+            # Batch-first; permute once at _set_policy_rnn_state.
+            batch[k] = v[idx]
+        batch["_batch_idx"] = idx
+        batch["_epoch"] = epoch
+        return batch
+
+    def _micro_batch_samples(self) -> Optional[int]:
+        """Samples per micro-batch of the policy's minibatches (``algo_cfg.micro_batch_size``),
+        or None without micro-batching."""
+        return micro_batch_samples(
+            self.micro_batch_size, minibatch_size=self.minibatch_size,
+            seq_length=self.decision_seq_length, where="algo_cfg")
 
     def _writeback_dist_params(self, idx, params: Dict[str, Tensor]) -> None:
         """Write the pre-step distribution params of the minibatch at ``idx`` (its
@@ -1600,16 +1697,18 @@ class Algorithm(ABC):
                 metrics.update({PRE_STEP_PREFIX + name: value for name, value in snapshot.items()})
         return metrics
 
-    def _after_policy_step(
-        self, idx, out: Dict[str, Tensor], kls: list[Tensor]
-    ) -> Dict[str, Tensor]:
-        """The schedule's bookkeeping after a policy step: the pre-step distribution params, carried
-        in the step's output under :data:`PRE_STEP_PREFIX`, are popped out and written back to the
-        view, the KL joins the epoch's list and, under the ``legacy`` KL-adaptive schedule, steps
-        the LR (one host read per minibatch: the decision is per minibatch). Returns the metrics
-        left."""
+    def _writeback_pre_step(self, idx, out: Dict[str, Tensor]) -> Dict[str, Tensor]:
+        """The pre-step distribution params a policy step carried in its output under
+        :data:`PRE_STEP_PREFIX`, popped out and written back to the view rows ``idx`` the step
+        read. Returns the metrics left."""
         carried = [k for k in out if k.startswith(PRE_STEP_PREFIX)]
         self._writeback_dist_params(idx, {k[len(PRE_STEP_PREFIX) :]: out.pop(k) for k in carried})
+        return out
+
+    def _after_policy_step(self, out: Dict[str, Tensor], kls: list[Tensor]) -> Dict[str, Tensor]:
+        """The schedule's bookkeeping after a minibatch's policy step: the KL joins the epoch's
+        list and, under the ``legacy`` KL-adaptive schedule, steps the LR (one host read per
+        minibatch: the decision is per minibatch). Returns the metrics."""
         if "kl" in out:
             kls.append(out["kl"])
             if self._lr_adaptive and self.lr_scheduler.schedule_type == "legacy":
@@ -1622,28 +1721,73 @@ class Algorithm(ABC):
         (:meth:`_before_policy_step`) and after (:meth:`_extra_policy_steps`) the policy step run,
         then the pre-step distribution params are written back and the KL-adaptive LR steps
         (``legacy`` per minibatch, ``standard`` per epoch). The cadence decisions sit here, on the
-        host, between the steps; the epoch boundary is detected once, in one place."""
+        host, between the steps; the epoch boundary is detected once, in one place.
+
+        Under ``micro_batch_size`` a minibatch's steps run once per micro-batch, each gathered on
+        its own, inside the minibatch's one gradient-step block: every optimizer step accumulates
+        its gradient over them and steps after the last (``StepRunner.minibatch_part``), and the
+        minibatch reports the mean of their metrics. What is defined over the whole minibatch is
+        computed here, once, before its first forward, and handed to every micro-batch
+        (:meth:`_whole_minibatch_inputs`, and the observation statistics' pass), so the step
+        taken is the minibatch's whatever it is cut into."""
         self._begin_policy_epochs()
         kls: list[Tensor] = []
         cur_epoch = 0
-        for batch in self._iter_minibatches():
-            idx, epoch, inputs = self._step_inputs(batch)
+        micro_samples = self._micro_batch_samples()
+        total = next(iter(self._flat_view.values())).shape[0]
+        for epoch, minibatch_idx in self._iter_minibatch_plan():
             if epoch != cur_epoch:
                 self._end_epoch(cur_epoch, kls)
                 cur_epoch = epoch
+            parts = split_minibatch(minibatch_idx, micro_samples, total)
+            advance_stats = epoch == 0 and self.policy.obs_normalizer is not None
+            handed = None
+            if len(parts) > 1:
+                handed = self._whole_minibatch_inputs(minibatch_idx, epoch, len(parts))
+            outs: list[Dict[str, Tensor]] = []
             with self.step_runner.run_gradient_step() as run:
-                if epoch == 0 and self.policy.obs_normalizer is not None:
-                    run(self._obs_stats_step, inputs)
-                self._before_policy_step(run, idx, epoch, inputs)
-                out = run(self._policy_step, inputs)
-                self._extra_policy_steps(run, idx, epoch, out)
-            totals.add(self._after_policy_step(idx, out, kls))
+                if advance_stats and len(parts) > 1:
+                    # The whole minibatch's statistics before any part's forward, so that every
+                    # part is normalized as the minibatch taken in one would be. A part's rows
+                    # are judged on their own: one that is not finite leaves its part's rows
+                    # out (RunningNorm.update), where the minibatch taken whole leaves out all.
+                    for stats_idx in parts:
+                        run(self._obs_stats_step,
+                            self._step_inputs(self._gather_minibatch(epoch, stats_idx))[2])
+                for part, idx in enumerate(parts):
+                    _, _, inputs = self._step_inputs(self._gather_minibatch(epoch, idx))
+                    if handed is not None:
+                        inputs.update(handed[part])
+                    with self.step_runner.minibatch_part(part, len(parts)):
+                        if advance_stats and len(parts) == 1:
+                            # A minibatch taken whole advances them from the inputs its step
+                            # reads next, gathered once: the pass above would gather it twice.
+                            run(self._obs_stats_step, inputs)
+                        self._before_policy_step(run, idx, epoch, inputs)
+                        out = run(self._policy_step, inputs)
+                        self._extra_policy_steps(run, idx, epoch, out)
+                    outs.append(self._writeback_pre_step(idx, out))
+            totals.add(self._after_policy_step(merge_part_metrics(outs), kls))
         self._end_epoch(cur_epoch, kls)
 
     def _adaptive_lr_step(self, kl_in: float) -> None:
         """One decision of the KL-adaptive LR scheduler on the all-rank KL ``kl_in`` (PPO wraps it
         to log the scheduler's inputs and moves)."""
         self.lr_scheduler.step(kl_in)
+
+    def _whole_minibatch_inputs(
+        self, idx: Tensor | slice, epoch: int, parts: int
+    ) -> list[Dict[str, Tensor]]:
+        """The step inputs that are defined over a whole minibatch -- the view's samples ``idx``,
+        which the schedule cuts into ``parts`` micro-batches -- computed once on the host before
+        its first forward: one dict per micro-batch, in order, which the schedule adds to that
+        micro-batch's inputs. Here what the policy's loss terms declare (``Loss.whole_minibatch``:
+        a usable-row count, statistics that advance once per minibatch), the same for every
+        micro-batch; a subclass adds its own, a per-row tensor cut with ``part_rows`` (PPO: the
+        advantages normalized over the minibatch, the exploration module's loss weights). Every
+        rank calls it once per cut minibatch, so a collective inside it stays aligned."""
+        shared = self.losses.whole_minibatch("policy", self._flat_view, idx, parts)
+        return [dict(shared) for _ in range(parts)]
 
     def _begin_policy_epochs(self) -> None:
         """Before the first minibatch of the policy's epochs (PPO: the target log-prob snapshot and
@@ -1671,25 +1815,48 @@ class Algorithm(ABC):
 
     def _critic_epochs(self, totals: MetricAccumulator) -> None:
         """The asymmetric critic's update on the shared view: its own epochs and minibatch size
-        (``Critic.minibatches``), its observation statistics advancing from every epoch-0
+        (``Critic.minibatch_plan``), its observation statistics advancing from every epoch-0
         minibatch, one step per minibatch through the runner, the last minibatch's explained
         variance, its per-update LR step at the end."""
         critic = self.critic
         assert critic is not None
         view = self._flat_view
         last_context: Dict[str, Tensor] = {}
-        for minibatch in critic.minibatches(
-            view, self._rnn_initials, self.decision_seq_length,
-            metadata=self._get_planner_metadata(view),
+        micro_samples = micro_batch_samples(
+            critic.micro_batch_size, minibatch_size=critic.minibatch_size,
+            seq_length=self.decision_seq_length, where="critic")
+        total = next(iter(view.values())).shape[0]
+        for epoch, minibatch_idx in critic.minibatch_plan(
+            view, self.decision_seq_length, metadata=self._get_planner_metadata(view),
         ):
-            epoch = minibatch.pop("_epoch")
+            # Under critic.micro_batch_size the critic step accumulates its gradient over the
+            # minibatch's micro-batches, as the policy's does (_policy_epochs).
+            parts = split_minibatch(minibatch_idx, micro_samples, total)
+            advance_stats = epoch == 0 and critic.obs_normalizer is not None
+            outs: list[Dict[str, Tensor]] = []
+            contexts: list[Dict[str, Tensor]] = []
             with self.step_runner.run_gradient_step() as run:
-                if epoch == 0 and critic.obs_normalizer is not None:
-                    run(self._critic_stats_step, minibatch)
-                out = run(self._critic_step, minibatch)
-            carried = [k for k in out if k.startswith(CRITIC_CONTEXT_PREFIX)]
-            last_context = {k[len(CRITIC_CONTEXT_PREFIX):]: out.pop(k) for k in carried}
-            totals.add(out)
+                if advance_stats and len(parts) > 1:
+                    # Before any part's forward and a part at a time, as the policy's
+                    # statistics advance (_policy_epochs).
+                    for stats_idx in parts:
+                        run(self._critic_stats_step,
+                            critic.gather_minibatch(view, self._rnn_initials, stats_idx))
+                for part, idx in enumerate(parts):
+                    minibatch = critic.gather_minibatch(view, self._rnn_initials, idx)
+                    with self.step_runner.minibatch_part(part, len(parts)):
+                        if advance_stats and len(parts) == 1:
+                            # Taken whole: from the one gather its step reads next.
+                            run(self._critic_stats_step, minibatch)
+                        out = run(self._critic_step, minibatch)
+                    carried = [k for k in out if k.startswith(CRITIC_CONTEXT_PREFIX)]
+                    contexts.append({k[len(CRITIC_CONTEXT_PREFIX):]: out.pop(k) for k in carried})
+                    outs.append(out)
+            # The minibatch's context is its parts' rows together, so the once-per-update
+            # diagnostics read the whole last minibatch whatever it was cut into.
+            last_context = contexts[0] if len(contexts) == 1 else {
+                name: torch.cat([context[name] for context in contexts]) for name in contexts[0]}
+            totals.add(merge_part_metrics(outs))
         # once per update, outside the recorded step: the last minibatch's explained variance
         totals.add(critic.update_diagnostics(last_context))
         critic.finish_update()

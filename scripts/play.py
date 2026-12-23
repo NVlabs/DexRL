@@ -15,7 +15,7 @@ import sys
 
 from dex_rl.utils.compat import patch_scipy; patch_scipy()  # noqa: E702
 
-from isaaclab.app import AppLauncher
+from isaaclab.app import AppLauncher, validate_launch
 from dex_rl.utils.launch import (
     assert_usd_not_preloaded,
     build_play_parser,
@@ -92,6 +92,7 @@ def main() -> None:
     apply_overrides(env_cfg, extra_args, "env")
     if hasattr(env_cfg, "finalize") and obs_groups:
         env_cfg.finalize(obs_groups)
+    validate_launch(env_cfg, args_cli)
     env = gym.make(task_id, cfg=env_cfg)
     try:
         # Rendering removes closed viewers from the live list. Retain the initial

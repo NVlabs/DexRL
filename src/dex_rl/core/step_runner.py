@@ -115,6 +115,8 @@ class StepRunner:
         self._in_gradient_step = (
             False  # inside a run_gradient_step() block; run() is refused outside one
         )
+        #: Which of a minibatch's micro-batches the steps are on, and of how many (:meth:`minibatch_part`).
+        self.part: tuple[int, int] = (0, 1)
         self.mode: ExecutionMode = (
             Recorded(self, compile_mode)
             if cuda_graph
@@ -128,6 +130,12 @@ class StepRunner:
     @property
     def records(self) -> bool:
         return isinstance(self.mode, Recorded)
+
+    @property
+    def eager(self) -> bool:
+        """Whether steps run as written, neither compiled nor recorded: what a gradient
+        accumulated over several forwards needs (:meth:`minibatch_part`)."""
+        return isinstance(self.mode, Eager)
 
     @property
     def compiles_networks(self) -> bool:
@@ -222,6 +230,29 @@ class StepRunner:
                 yield self.run
         finally:
             self._in_gradient_step = False
+
+    @contextmanager
+    def minibatch_part(self, part: int, parts: int) -> Iterator[None]:
+        """The steps run inside are on micro-batch ``part`` of the ``parts`` equal ones a minibatch
+        was cut into to bound its memory: every optimizer step accumulates its gradient over the
+        parts and steps once, after the last (:meth:`OptimizerStep.run`). One gradient step spans
+        the parts. Eager execution only: a compiled or recorded step's gradient is one replay's
+        output and does not outlive the next."""
+        # The on-policy bind refuses this by config key (Algorithm._check_micro_batches); the
+        # runner holds it for any schedule that cuts a minibatch without that bind.
+        if parts > 1 and not self.eager:
+            raise ValueError(
+                "micro-batches accumulate a gradient over several forwards, which a compiled or "
+                "recorded step cannot hold: leave algo_cfg.compile_mode null and cuda_graph false, "
+                "or drop micro_batch_size."
+            )
+        if not 0 <= part < parts:
+            raise ValueError(f"micro-batch {part} of {parts}")
+        self.part = (part, parts)
+        try:
+            yield
+        finally:
+            self.part = (0, 1)
 
     def register(self, step: OptimizerStep) -> None:
         """Every optimizer step announces itself: its optimizer must be its own (a second step on

@@ -1,0 +1,25 @@
+type: MotorGazeGaussianActionHeadBlock
+input_dim: ???
+# The whole action's width, [motor | gaze].
+action_dim: ???
+# How many trailing action dims are the gaze; they are left out of the likelihood.
+gaze_action_dim: ???
+# The fields below are GaussianActionHeadBlock's, documented in gaussian.yaml. This head
+# takes a diagonal sigma_mode and squash none only. A chunked head (action_chunk_size > 1)
+# must also wire `mode: <key>` in predict_outputs.
+action_chunk_size: 1
+log_std_init: 0.0
+mean_activation: none
+mean_init: default
+sigma_mode: free
+num_sigma_blocks: null
+fixed_sigma: null
+log_std_bounds: [-.inf, .inf]
+log_std_mode: clamp
+squash: none
+action_bounds: [-1.0, 1.0]
+tanh_loc: false
+noise_clip: null
+sampling_mode: icdf
+inputs: ???
+outputs: ???

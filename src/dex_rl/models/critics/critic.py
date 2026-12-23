@@ -51,8 +51,8 @@ class Critic:
 
     API:
         ``estimate(critic_obs, value_normalizer) -> value``
-        ``minibatches(view, rnn_initials, seq_length, *, metadata)``
-        / ``advance_obs_stats`` / ``prepare``
+        ``minibatch_plan(view, seq_length, *, metadata)`` /
+        ``gather_minibatch(view, rnn_initials, idx)`` / ``advance_obs_stats`` / ``prepare``
         ``critic_context`` (``@optimizer_step("critic", apply_at="critic")``, bound as
         ``critic_opt_step``: the forward and the context the runner sums through the critic's
         ``losses`` registry, the total logged as ``critic_loss``) / ``finish_update``
@@ -121,6 +121,7 @@ class Critic:
 
         self.num_epochs      = cfg.num_epochs
         self.minibatch_size       = cfg.minibatch_size
+        self.micro_batch_size     = cfg.micro_batch_size
         self.clip_value       = cfg.clip_value
         self.fail_on_nonfinite_grad = cfg.fail_on_nonfinite_grad
         self.normalize_input  = cfg.normalize_input
@@ -358,24 +359,23 @@ class Critic:
         return val
 
     # ------------------------------------------------------------------
-    # Update: the algorithm's schedule (``Algorithm._critic_epochs``) iterates ``minibatches``,
-    # runs ``advance_obs_stats`` on epoch 0, and hands each ``prepare``d minibatch to the bound
-    # ``critic_opt_step`` -- eager, compiled or recorded by the algorithm's StepRunner.
+    # Update: the algorithm's schedule (``Algorithm._critic_epochs``) iterates ``minibatch_plan``,
+    # gathers each minibatch (``gather_minibatch``), runs ``advance_obs_stats`` on epoch 0, and
+    # hands each ``prepare``d minibatch to the bound ``critic_opt_step`` -- eager, compiled or
+    # recorded by the algorithm's StepRunner.
     # ------------------------------------------------------------------
 
-    def minibatches(
+    def minibatch_plan(
         self,
         view: Dict[str, Tensor],
-        rnn_initials: Optional[Dict[str, Tensor]],
         seq_length: int,
         *,
         metadata: dict[str, Tensor] | None = None,
-    ) -> Iterator[Dict[str, Tensor]]:
-        """The critic's own minibatch schedule over the algorithm's flat or window view:
-        ``num_epochs`` passes of ``minibatch_size`` rows (windows when ``seq_length > 1``),
-        shuffled when ``shuffle_data``; the per-window recurrent initials ride along in cuDNN's
-        ``(layers, B, U)`` layout. Every minibatch carries its ``_epoch`` and its ``_batch_idx``
-        (the view rows it holds).
+    ) -> Iterator[tuple[int, Tensor]]:
+        """The critic's own minibatch schedule over the algorithm's flat or window view, before
+        any gather: ``(epoch, idx)`` per minibatch, ``num_epochs`` passes of ``minibatch_size``
+        rows (windows when ``seq_length > 1``), shuffled when ``shuffle_data``; ``idx`` is the
+        view rows the minibatch holds, which :meth:`gather_minibatch` gathers.
 
         Every step is a DDP collective, so the ranks must yield the same number of minibatches
         per epoch: the algorithm refuses at bind a group whose ranks hold different row counts
@@ -404,15 +404,20 @@ class Critic:
         chunk = max(self.minibatch_size // seq_length, 1) if seq_length > 1 else self.minibatch_size
         if metadata is None:
             metadata = extract_planner_metadata(view, total)
-        for epoch, idx in self.planner.plan(
+        yield from self.planner.plan(
             total, chunk, self.num_epochs, device=rows.device, can_slice=False, meta=metadata
-        ):
-            batch = {name: tensor[idx] for name, tensor in view.items()}
-            for key, initials in (rnn_initials or {}).items():
-                batch[key] = initials[idx].transpose(0, 1).contiguous()
-            batch["_batch_idx"] = idx
-            batch["_epoch"] = epoch
-            yield batch
+        )
+
+    def gather_minibatch(
+        self, view: Dict[str, Tensor], rnn_initials: Optional[Dict[str, Tensor]], idx: Tensor
+    ) -> Dict[str, Tensor]:
+        """The view rows ``idx`` as a minibatch: every column, the per-window recurrent initials
+        in cuDNN's ``(layers, B, U)`` layout, and the rows themselves as ``_batch_idx``."""
+        batch = {name: tensor[idx] for name, tensor in view.items()}
+        for key, initials in (rnn_initials or {}).items():
+            batch[key] = initials[idx].transpose(0, 1).contiguous()
+        batch["_batch_idx"] = idx
+        return batch
 
     def finish_update(self) -> None:
         """End of the critic's epochs: the update count and the per-update LR schedule."""

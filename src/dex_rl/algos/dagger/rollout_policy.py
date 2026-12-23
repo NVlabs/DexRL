@@ -207,6 +207,15 @@ class DAggerRolloutPolicy(RolloutPolicy):
         nets["teacher"] = self._teacher.policy
         return nets
 
+    def observe_step(self, info: Optional[Dict[str, Any]]) -> None:
+        """Hand the info to the teacher too: its blocks may ask the env to state what they
+        hold, as the student's may."""
+        super().observe_step(info)
+        self._teacher.observe_step(info)
+
+    def is_observed_aux_key(self, name: str) -> bool:
+        return super().is_observed_aux_key(name) or self._teacher.is_observed_aux_key(name)
+
     def extra_records(self, obs: Dict[str, Tensor], extras: Dict[str, Tensor]):
         """Run the teacher and stash its distribution params under teacher_*.
 

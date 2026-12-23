@@ -18,8 +18,11 @@ After ``import dex_rl.nn.blocks``, the following are callable via
     - LSTMEncoderBlock
     - ImageEncoderBlock
     - ConcatBlock
+    - InstructionTokensBlock
     - MultiviewFusionBlock
+    - VisionLanguageFusionBlock
     - GaussianActionHeadBlock
+    - MotorGazeGaussianActionHeadBlock
     - LinearValueHeadBlock
     - MLPHeadBlock
 """
@@ -28,11 +31,15 @@ from dex_rl.nn.blocks.action_heads import (  # noqa: F401
     ActionHeadBlock,
     GaussianActionHeadBlock,
     GaussianActionHeadConfig,
+    MotorGazeGaussianActionHeadBlock,
+    MotorGazeGaussianActionHeadConfig,
 )
 from dex_rl.nn.blocks.encoders import (  # noqa: F401
     EncoderBlock,
     ImageEncoderBlock,
     ImageEncoderConfig,
+    InstructionTokensBlock,
+    InstructionTokensConfig,
     LSTMEncoderBlock,
     LSTMEncoderConfig,
     MLPEncoderBlock,
@@ -44,6 +51,8 @@ from dex_rl.nn.blocks.fusion import (  # noqa: F401
     FusionBlock,
     MultiviewFusionBlock,
     MultiviewFusionConfig,
+    VisionLanguageFusionBlock,
+    VisionLanguageFusionConfig,
 )
 from dex_rl.nn.blocks.heads import (  # noqa: F401
     HeadBlock,
@@ -69,11 +78,14 @@ __all__ = [
     "MLPEncoderBlock", "MLPEncoderConfig",
     "LSTMEncoderBlock", "LSTMEncoderConfig",
     "ImageEncoderBlock", "ImageEncoderConfig",
+    "InstructionTokensBlock", "InstructionTokensConfig",
     # Fusion
     "ConcatBlock", "ConcatBlockConfig",
     "MultiviewFusionBlock", "MultiviewFusionConfig",
+    "VisionLanguageFusionBlock", "VisionLanguageFusionConfig",
     # Action heads
     "GaussianActionHeadBlock", "GaussianActionHeadConfig",
+    "MotorGazeGaussianActionHeadBlock", "MotorGazeGaussianActionHeadConfig",
     # Value heads
     "LinearValueHeadBlock", "LinearValueHeadConfig",
 ]

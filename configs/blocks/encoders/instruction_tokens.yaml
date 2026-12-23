@@ -1,0 +1,18 @@
+type: InstructionTokensBlock
+# The instructions the env can give, in the order its indices count: a JSON list of strings
+# at pkg:<package>/<relpath> or an absolute path.
+instructions_path: ???
+# The frozen text encoder, at a pinned revision so cached features stay one model's.
+encoder_checkpoint: nvidia/Cosmos3-Edge
+encoder_revision: 6f58f6b4c91288838e60b6bcb2cc45d997e961de
+# The encoder's token capacity (an instruction beyond it is refused) and feature width.
+max_tokens: 128
+language_dim: 2048
+# Where the instructions' features are kept, and where the encoder runs when they are not
+# cached yet.
+cache_dir: ~/.cache/dex_rl/instructions
+encoding_device: cuda
+# The width the tokens are projected to.
+width: ???
+inputs: ???
+outputs: ???

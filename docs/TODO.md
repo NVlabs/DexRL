@@ -385,7 +385,7 @@ historical `warmup_transitions` measurements predate today's
   graph + the obs groups it consumes + its `UpdateBlockConfig` (optimizer / lr_scheduler /
   num_epochs / minibatch_size) + its losses, declared under `update_blocks:`; `PPO.update`
   iterates the declared blocks; the critic becomes an in-graph value head that is one block
-  (deleting `Critic.minibatches`' bespoke schedule and its `_rnn_priv_*` keys). Sequencing: (1) N-group
+  (deleting `Critic.minibatch_plan`'s bespoke schedule and its `_rnn_priv_*` keys). Sequencing: (1) N-group
   `ObsConfig` + `extract` returning `{group: tensor}`, legacy `policy_keys` / `critic_keys` as
   derived views; (2) `update_blocks` parse + a legacy-shape translator + a parity test; (3)
   block-loop `PPO.update` (two blocks via the translator, no behaviour change); (4) fold the
@@ -435,7 +435,7 @@ historical `warmup_transitions` measurements predate today's
   `terminal_<key>` boundary obs). For a *dedicated* env obs key consumed by nobody but the
   exploration module, verify the rollout worker ships it through shared memory.
 
-- **An `OnPolicyAlgorithm` intermediate for PPO and DAgger** — `_policy_epochs`, `_critic_epochs`, `_policy_step`, the statistics steps and the four hooks sit on the shared `Algorithm` base although `OffPolicy` never touches them, and they require attributes the base does not declare (`policy_opt_step`, `value_normalizer`, `lr_scheduler.schedule_type`, `_flat_view`, `_rnn_initials`, `seq_length`, the critic's `minibatches` / `prepare` / `advance_obs_stats` / `finish_update`). An intermediate base for PPO and DAgger would own the schedule and critic, together with `_refuse_shorter_last_minibatch`, `_refuse_a_freeze_schedule_under_a_recording` and the bind's on-policy `policy_opt_step` check.
+- **An `OnPolicyAlgorithm` intermediate for PPO and DAgger** — `_policy_epochs`, `_critic_epochs`, `_policy_step`, the statistics steps and the four hooks sit on the shared `Algorithm` base although `OffPolicy` never touches them, and they require attributes the base does not declare (`policy_opt_step`, `value_normalizer`, `lr_scheduler.schedule_type`, `_flat_view`, `_rnn_initials`, `seq_length`, the critic's `minibatch_plan` / `gather_minibatch` / `prepare` / `advance_obs_stats` / `finish_update`). An intermediate base for PPO and DAgger would own the schedule and critic, together with `_refuse_shorter_last_minibatch`, `_refuse_a_freeze_schedule_under_a_recording` and the bind's on-policy `policy_opt_step` check.
 
 - **DAgger critic loss never logged — completed.** `Critic.update` is gone: `Algorithm._critic_epochs` runs the critic's optimizer step for PPO and DAgger alike and `critic_loss` reaches the metrics through the accumulator (`tests/test_ppo_cuda_graph.py::test_dagger_records_its_update` pins it for DAgger).
 

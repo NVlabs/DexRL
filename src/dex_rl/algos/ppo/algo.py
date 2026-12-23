@@ -67,6 +67,12 @@ from dex_rl.utils.lr_scheduler import (
     validate_configured_optimizer_lr,
 )
 from dex_rl.utils.metrics import Metric, MetricAccumulator
+from dex_rl.utils.microbatch import (
+    WHOLE_MINIBATCH_PREFIX,
+    part_rows,
+    split_minibatch,
+    whole_minibatch_entries,
+)
 from dex_rl.utils.normalization import parse_normalization_cfg
 from dex_rl.utils.optim import (
     build_optimizer,
@@ -95,6 +101,9 @@ from neural_blocks import BlockGraph
 REPLAY_DEFAULTS = ReplayRules.RAW_CONSUMER_RULES              # {"retention": "FreeAfterUse", "flow_control": "NoFlowControl"}
 SAMPLING_BY_RETENTION = WHOLE_HORIZON_SAMPLING               # {False: "OldestFirst", True: "LeastTrainedFirst"}
 
+#: A micro-batch's rows of the advantages the schedule normalized over its whole minibatch
+#: (``normalization.advantage.scope: minibatch``), in its step inputs.
+MINIBATCH_ADVANTAGE_KEY = WHOLE_MINIBATCH_PREFIX + "advantage"
 
 
 
@@ -422,6 +431,11 @@ class PPO(Algorithm):
         self._flat_view = None
         self._planner_metadata = None
         self._rnn_initials = None
+        # What the exploration module defined over the minibatch being cut into micro-batches,
+        # from the schedule's hook to the predictor's steps on its parts. Never another
+        # minibatch's: the hook writes it before the first part of every cut minibatch of an
+        # epoch the predictor trains on, and only such a minibatch's parts read it.
+        self._exploration_minibatch: Dict[str, Tensor] = {}
         if self.normalize_value:
             self.policy.set_value_normalizer(
                 RunningNorm((1,), clip=self.value_clip, initial_count=1.0).to(self.device))
@@ -495,6 +509,7 @@ class PPO(Algorithm):
         self.entropy_coef  = cfg["entropy_coef"]
         self.max_grad_norm = cfg["max_grad_norm"]
         self.minibatch_size    = cfg["minibatch_size"]
+        self.micro_batch_size  = cfg["micro_batch_size"]
         self.num_epochs   = cfg["num_epochs"]
         self.num_envs      = cfg["num_envs"]
         self.device        = cfg["device"]
@@ -649,6 +664,23 @@ class PPO(Algorithm):
             self.clip_eps_high = None if _ceh is None else float(_ceh)
             _ism = cfg.get("imp_samp_max")
             self.imp_samp_max = None if _ism is None else float(_ism)
+
+    def _check_micro_batches(self, buffer: Buffer) -> None:
+        """The shared refusals, and the decoupled surrogate's hard mask: it averages over the
+        rows it keeps, which each forward decides from its own rows' log-probs, so a
+        micro-batch cannot be handed the minibatch's count before its first forward."""
+        super()._check_micro_batches(buffer)
+        if (
+            self.micro_batch_size is not None
+            and self.policy_surrogate == "decoupled"
+            and self.behave_weight_threshold is not None
+        ):
+            raise ValueError(
+                "algo_cfg.behave_weight_threshold with algo_cfg.micro_batch_size: the decoupled "
+                "surrogate averages over the rows its hard mask keeps, a count each micro-batch's "
+                "forward would take over its own rows, so the accumulated step would not be the "
+                "minibatch's. Set behave_weight_threshold to null, or drop micro_batch_size."
+            )
 
     # ------------------------------------------------------------------
     # ── Subclass override points ──────────────────────────────────────
@@ -1101,6 +1133,16 @@ class PPO(Algorithm):
                 update_from=self._value_update_from, fresh=self._fresh_rows(data),
             )
 
+    def _normalize_minibatch_advantages(self, advantage: Tensor) -> Tensor:
+        """A whole minibatch's ``advantage`` standardized by its own moments
+        (``normalization.advantage.scope: minibatch``)."""
+        return normalize_advantages(
+            advantage,
+            eps=self.advantage_eps,
+            cross_rank=self.advantage_cross_rank,
+            dist_ctx=self.dist,
+        )
+
     def build_loss_context(
         self, batch: Dict[str, Tensor], bus: Dict[str, Tensor],
     ) -> Dict[str, Any]:
@@ -1149,8 +1191,13 @@ class PPO(Algorithm):
 
         advantage = batch["advantage"]
         if self.normalize_advantage and self.advantage_scope == "minibatch":
-            advantage = normalize_advantages(
-                advantage, eps=self.advantage_eps, cross_rank=self.advantage_cross_rank, dist_ctx=self.dist)
+            if MINIBATCH_ADVANTAGE_KEY in batch:
+                # a micro-batch: its rows of the minibatch's advantages, which the schedule
+                # normalized before the cut (_whole_minibatch_inputs)
+                advantage = batch[MINIBATCH_ADVANTAGE_KEY]
+            else:
+                advantage = self._normalize_minibatch_advantages(advantage)
+
 
         ctx: Dict[str, Any] = {
             # Forward-pass outputs (current policy params)
@@ -1227,8 +1274,41 @@ class PPO(Algorithm):
         batch = self._prepare_batch(batch)
         bus = self._build_bus(batch)
         ctx = self.build_loss_context(batch, bus)
+        ctx.update(whole_minibatch_entries(batch))
         ctx["kl_snap"] = self._snapshot_kl(batch, ctx["emb"], ctx)
         return ctx
+
+    def _whole_minibatch_inputs(
+        self, idx: Tensor | slice, epoch: int, parts: int
+    ) -> list[Dict[str, Tensor]]:
+        """The loss terms' entries, and PPO's own two: under ``normalization.advantage.scope:
+        minibatch`` each micro-batch's rows of the advantages normalized over the whole minibatch
+        (:data:`MINIBATCH_ADVANTAGE_KEY`), and, when the predictor trains this epoch, what the
+        exploration module defines over the minibatch's rows, held for
+        :meth:`_extra_policy_steps`."""
+        handed = super()._whole_minibatch_inputs(idx, epoch, parts)
+        if self.normalize_advantage and self.advantage_scope == "minibatch":
+            view = self._flat_view
+            advantage = self._normalize_minibatch_advantages(view["advantage"][idx])
+            for part, entries in enumerate(handed):
+                entries[MINIBATCH_ADVANTAGE_KEY] = part_rows(advantage, part, parts)
+        if self._predictor_trains(epoch):
+            self._exploration_minibatch = self.exploration.whole_minibatch(
+                self._predictor_rows(idx), parts
+            )
+        return handed
+
+    def _predictor_rows(self, idx: Tensor | slice) -> Tensor | slice:
+        """The rows of the exploration module's cached stream under the view's samples
+        ``idx``: the samples themselves, or the rows their sequence windows cover."""
+        return idx if self.decision_seq_length == 1 else self._seq_window_rows(idx)
+
+    def _predictor_trains(self, epoch: int) -> bool:
+        """Whether the exploration module's predictor steps on ``epoch``'s minibatches
+        (``predictor_update``: epoch 0, or every epoch); False without a module."""
+        return self.exploration is not None and (
+            epoch == 0 or self.exploration.predictor_update == "every_epoch"
+        )
 
     def _exploration_step(self, rows: Dict[str, Tensor]) -> Dict[str, Tensor]:
         """The exploration module's predictor step on this minibatch's rows of its cached
@@ -1247,15 +1327,20 @@ class PPO(Algorithm):
         — epoch 0 owns those. Cost: ~1/(3·num_epochs) of the update (one
         grad-free forward). One epoch's plan, not a break at the epoch-1 boundary: a lazy
         planner has already drawn epoch 1's permutation by the time it yields the first
-        minibatch that reveals the boundary.
+        minibatch that reveals the boundary. Under ``micro_batch_size`` each minibatch is
+        forwarded a micro-batch at a time, as the policy step forwards it, so the sweep
+        needs no more memory than a step's part.
         """
-        for batch in self._iter_minibatches(num_epochs=1):
-            idx, _, inputs = self._step_inputs(batch)
-            with self.step_runner.run_gradient_step() as run:
-                out = run(self._target_log_prob_step, inputs)
-            self._log_prob_target_snapshot[idx] = out["log_prob_target"].view_as(
-                self._log_prob_target_snapshot[idx]
-            )
+        micro_samples = self._micro_batch_samples()
+        total = next(iter(self._flat_view.values())).shape[0]
+        for epoch, minibatch_idx in self._iter_minibatch_plan(num_epochs=1):
+            for part in split_minibatch(minibatch_idx, micro_samples, total):
+                idx, _, inputs = self._step_inputs(self._gather_minibatch(epoch, part))
+                with self.step_runner.run_gradient_step() as run:
+                    out = run(self._target_log_prob_step, inputs)
+                self._log_prob_target_snapshot[idx] = out["log_prob_target"].view_as(
+                    self._log_prob_target_snapshot[idx]
+                )
 
     def _begin_policy_epochs(self) -> None:
         """Before the epochs: the per-sample target log-prob snapshot, keyed by global ``_batch_idx``
@@ -1280,12 +1365,15 @@ class PPO(Algorithm):
 
     def _extra_policy_steps(self, run, idx, epoch: int, out: Dict[str, Metric]) -> None:
         """The exploration module's predictor step on this minibatch's rows, gated by
-        ``predictor_update`` (epoch 0, or every epoch)."""
-        if self.exploration is not None and (
-            epoch == 0 or self.exploration.predictor_update == "every_epoch"
-        ):
-            rows = idx if self.decision_seq_length == 1 else self._seq_window_rows(idx)
-            out.update(run(self._exploration_step, self.exploration.train_rows(rows)))
+        ``predictor_update`` (epoch 0, or every epoch). A micro-batch's rows carry its part of
+        what the module defined over the whole minibatch (:meth:`_whole_minibatch_inputs`)."""
+        if self._predictor_trains(epoch):
+            inputs = self.exploration.train_rows(self._predictor_rows(idx))
+            part, parts = self.step_runner.part
+            if parts > 1:
+                for name, whole in self._exploration_minibatch.items():
+                    inputs[name] = part_rows(whole, part, parts)
+            out.update(run(self._exploration_step, inputs))
 
     def _end_epoch(self, epoch: int, kls: list[Tensor]) -> None:
         super()._end_epoch(epoch, kls)

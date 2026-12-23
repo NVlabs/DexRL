@@ -1,7 +1,7 @@
 """End-to-end contracts for non-overlapping Gaussian action chunks."""
 
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -1049,20 +1049,18 @@ def test_chunked_recurrent_critic_minibatches_use_decision_rows(
         discount=algo.gamma,
     )
     batches = []
-    minibatches = algo.critic.minibatches
+    gather_minibatch = algo.critic.gather_minibatch
 
     def record_batches(
         view: dict[str, torch.Tensor],
         initials: dict[str, torch.Tensor] | None,
-        seq_length: int,
-        *,
-        metadata: dict[str, torch.Tensor] | None = None,
-    ) -> Iterator[dict[str, torch.Tensor]]:
-        for batch in minibatches(view, initials, seq_length, metadata=metadata):
-            batches.append(tuple(batch["critic_obs"].shape))
-            yield batch
+        idx: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        batch = gather_minibatch(view, initials, idx)
+        batches.append(tuple(batch["critic_obs"].shape))
+        return batch
 
-    monkeypatch.setattr(algo.critic, "minibatches", record_batches)
+    monkeypatch.setattr(algo.critic, "gather_minibatch", record_batches)
     next(iter(collector))
     with buffer.acquire() as batch:
         logs = algo.train_on(batch)

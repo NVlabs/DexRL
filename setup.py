@@ -23,7 +23,7 @@ import setuptools
 
 setuptools.setup(
     name="dex_rl",
-    version="1.0.0",
+    version="1.1.0",
     description="Modular reinforcement learning library for robotics",
     python_requires=">=3.11",
     license_files=["LICENSE", "NOTICE", "THIRD_PARTY.md", "licenses/torchvision/LICENSE"],
@@ -35,6 +35,7 @@ setuptools.setup(
     extras_require={
         "bench": ["matplotlib", "triton", "warp-lang"],
         "gym": ["gymnasium"],
+        "language": ["accelerate", "filelock", "transformers>=5.17"],
         "logging": ["requests", "urllib3", "wandb"],
         "vision": ["Pillow", "torchvision", "warp-lang"],
     },

@@ -309,6 +309,16 @@ class SAPG(PPO):
             raise ValueError("SAPG requires non-retaining rollout storage")
         super().bind_buffer(buffer)
 
+    def _check_micro_batches(self, buffer: Buffer) -> None:
+        """SAPG's planner absorbs the batch's tail into its last minibatch, whose size the
+        donor-augmented batch decides, so no micro-batch size is known to cut it."""
+        if self.micro_batch_size is not None or self.critic.micro_batch_size is not None:
+            raise ValueError(
+                "SAPG does not take micro_batch_size: its planner absorbs the tail of the "
+                "donor-augmented batch into the last minibatch, which equal micro-batches need "
+                "not cut. Drop algo_cfg.micro_batch_size and critic.micro_batch_size."
+            )
+
     def _refuse_shorter_last_minibatch(self, buffer: Buffer) -> None:
         """Refuse multiple capture shapes after donor sharding and tail absorption."""
         spec = self.sapg_cfg

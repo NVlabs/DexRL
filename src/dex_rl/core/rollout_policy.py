@@ -36,7 +36,7 @@ methods is the contract.
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Protocol, Tuple
 
 import torch
 from torch import Tensor
@@ -63,6 +63,48 @@ class ObsTransform(Protocol):
     def __call__(self, obs: Dict[str, Tensor], masks: Optional[Dict[str, Tensor]] = None) -> Dict[str, Tensor]: ...
 
     def reset(self, dones: Tensor) -> None: ...
+
+
+def check_env_stated(
+    env_stated: Mapping[str, Tuple[int, str]], info: Optional[Dict[str, Any]]
+) -> None:
+    """Refuse an env whose info does not state what a policy's blocks hold.
+
+    Args:
+        env_stated: The policy's ``env_stated_values``: aux key -> the int64 a block holds
+            for it and a phrase naming that block.
+        info: The env's info, whose ``aux_info`` states each key as int64 (num_envs, 1).
+
+    Raises:
+        ValueError: ``info`` is None or lacks a key, a value is not int64 (num_envs, 1), or
+            some env's is not the block's.
+    """
+    for key, (held, holder) in env_stated.items():
+        if info is None:
+            raise ValueError(
+                f"the policy was handed no info to read {key} from: the env's first info "
+                f"must state what {holder}"
+            )
+        aux = info.get("aux_info", {})
+        if key not in aux:
+            raise ValueError(
+                f"the env's info carries no {key}, which must state what {holder}: its "
+                f"aux_info has {sorted(aux)}"
+            )
+        stated = aux[key]
+        if stated.dtype != torch.int64 or stated.ndim != 2 or stated.shape[1] != 1:
+            raise ValueError(
+                f"the env's {key} is {stated.dtype} {tuple(stated.shape)}, not torch.int64 "
+                "(num_envs, 1); a float does not carry an int64's 63 bits"
+            )
+        # Every env's row: each env's observations index what its own row states.
+        differing = stated[stated != held]
+        if differing.numel():
+            raise ValueError(
+                f"the env's {key} is {int(differing[0])}, not the {held} that {holder}, in "
+                f"{differing.numel()} of {stated.shape[0]} envs: the env and the policy were "
+                "built for different ones"
+            )
 
 
 class RolloutPolicy:
@@ -141,6 +183,15 @@ class RolloutPolicy:
         # Whether ``critic_obs`` belongs in the rollout record. Structural: a
         # consumer either owns a critic or declared the keys.
         self._emit_critic_obs = critic is not None or bool(critic_obs_keys)
+        # What the env's first info must state for the policy to read its observations (aux
+        # key -> the int64 a block holds for it and a phrase naming that block), checked once
+        # in ``observe_step``; empty for a policy whose blocks ask for none.
+        # Non-composed policies and test doubles may omit this optional declaration.
+        env_stated_values = getattr(policy, "env_stated_values", None)
+        self._env_stated: Dict[str, Tuple[int, str]] = (
+            dict(env_stated_values()) if callable(env_stated_values) else {}
+        )
+        self._env_stated_checked = False
         # Pre-allocated RNN snapshot buffers keyed by rnn_state_key(name, i).
         # Filled by ``snapshot_rnn_state()`` at BPTT window boundaries —
         # zero-alloc steady state after first call. Layout is env-major
@@ -353,7 +404,15 @@ class RolloutPolicy:
         that skips the call for a frame transforms that frame without masks, which a
         background-replacing augmentation refuses. Without an ``obs_transform`` there is
         nothing to stash and the aux dict is not scanned.
+
+        The first info must carry every aux key the policy's blocks ask the env to state
+        (``env_stated_values``), as int64 (num_envs, 1), equal to the value the block holds:
+        the identity of what the env's observations index, such as an instruction
+        vocabulary's digest.
         """
+        if self._env_stated and not self._env_stated_checked:
+            check_env_stated(self._env_stated, info)
+            self._env_stated_checked = True
         if info is None or self._obs_transform is None:
             self._last_masks = None
             return
@@ -365,11 +424,13 @@ class RolloutPolicy:
     def is_observed_aux_key(self, name: str) -> bool:
         """Whether ``info["aux_info"][name]`` is consumed by :meth:`observe_step` and
         therefore must NOT be written to the buffer as ``aux_<name>``. Only a policy
-        with an ``obs_transform`` consumes anything: the ``mask_*`` keys are that
-        transform's foreground masks, never supervision targets. Without a transform
-        every aux key is the host's to store. Collectors split env-side ``aux_info``
-        with this.
+        with an ``obs_transform`` consumes the ``mask_*`` keys, that transform's
+        foreground masks, never supervision targets; a key the policy's blocks ask the
+        env to state is this policy's to check. Every other aux key is the host's to
+        store. Collectors split env-side ``aux_info`` with this.
         """
+        if name in self._env_stated:
+            return True
         return self._obs_transform is not None and "mask" in name
 
     def extra_records(

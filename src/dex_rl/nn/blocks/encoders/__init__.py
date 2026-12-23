@@ -5,6 +5,10 @@ from dex_rl.nn.blocks.encoders.image_encoder import (  # noqa: F401
     ImageEncoderBlock,
     ImageEncoderConfig,
 )
+from dex_rl.nn.blocks.encoders.instruction_tokens import (  # noqa: F401
+    InstructionTokensBlock,
+    InstructionTokensConfig,
+)
 from dex_rl.nn.blocks.encoders.lstm import LSTMEncoderBlock, LSTMEncoderConfig  # noqa: F401
 from dex_rl.nn.blocks.encoders.mlp import MLPEncoderBlock, MLPEncoderConfig  # noqa: F401
 from dex_rl.nn.blocks.encoders.mono_cnn import (  # noqa: F401
@@ -22,5 +26,6 @@ __all__ = [
     "LSTMEncoderBlock", "LSTMEncoderConfig",
     "MonoCNNEncoderBlock", "MonoCNNEncoderConfig",
     "ImageEncoderBlock", "ImageEncoderConfig",
+    "InstructionTokensBlock", "InstructionTokensConfig",
     "TactileFilmCNNEncoderBlock", "TactileFilmCNNEncoderConfig",
 ]

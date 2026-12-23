@@ -18,8 +18,9 @@ import json
 import logging
 import os
 import pickle
+import weakref
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import IntEnum
@@ -223,6 +224,23 @@ class DistributedContext:
         #: throwaway stream per wrap would strand each re-wrapped module's gradient buckets where
         #: no later wrap could reuse them.
         self._wrap_streams: dict[int, torch.cuda.Stream] = {}
+        #: The DDP wrappers this context built and that are still alive: whose backward
+        #: :meth:`gradient_sync` can keep on this rank.
+        self._ddp_wrappers: weakref.WeakSet[nn.parallel.DistributedDataParallel] = weakref.WeakSet()
+
+    @contextmanager
+    def gradient_sync(self, sync: bool) -> Iterator[None]:
+        """Inside, with ``sync`` false, a backward through a DDP-wrapped module leaves its gradient
+        on this rank instead of averaging it over the ranks: for every backward but the last of a
+        gradient accumulated over several (micro-batches), whose last one, under ``sync`` true,
+        averages what all of them left. The forward belongs inside too: DDP decides at the forward
+        whether the backward that follows synchronizes. Parameters no wrapper owns are averaged by
+        hand where the step is taken (:meth:`allreduce_gradient_mean`), once, whatever ``sync``."""
+        with ExitStack() as stack:
+            if not sync:
+                for wrapper in tuple(self._ddp_wrappers):
+                    stack.enter_context(wrapper.no_sync())
+            yield
 
     @property
     def global_rank(self) -> int:
@@ -676,6 +694,7 @@ class DistributedContext:
             check_ignored_out_of_reducer(module, wrapped, ignored)
         if self.backend is not None:
             wrapped.register_comm_hook(self.backend, gradient_hook)
+        self._ddp_wrappers.add(wrapped)
         return wrapped
 
     def wrap_for_training(self, module, cfg, *, name: str = "module"):

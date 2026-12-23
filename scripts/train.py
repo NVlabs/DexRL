@@ -14,10 +14,11 @@ forces it on.
 from __future__ import annotations
 
 import sys
+from functools import partial
 
 from dex_rl.utils.compat import patch_scipy; patch_scipy()  # noqa: E702
 
-from isaaclab.app import AppLauncher
+from isaaclab.app import AppLauncher, validate_launch
 
 from dex_rl.utils.launch import (
     add_camera_arg,
@@ -46,10 +47,6 @@ configure_training_cameras(args_cli, extra_args)
 setup_multi_gpu_args(args_cli)
 _is_multi_gpu = getattr(args_cli, "multi_gpu", False)
 
-# AppLauncher defers CUDA setup until after Kit has started. launch_simulation
-# resolves the distributed device first, creating a CUDA context before Kit
-# boots, and a camera-enabled rank then faults inside Kit's interop plugin --
-# state-only ranks never touch it, which is why only distillation broke.
 sys.argv = [sys.argv[0]]
 # Resolving the policy config above can import the task module, so check here
 # rather than earlier: this is the last point before Kit loads its own USD.
@@ -113,7 +110,12 @@ def main() -> None:
     exp.seed = set_seed(exp.seed, rank_offset=dist_ctx.global_rank)
 
     # ── Environment ──────────────────────────────────────────────────────
-    env, obs_groups = make_isaac_env(exp, extra_args)
+    # Kit starts before task imports; its launcher selections still need to reach
+    # the finalized config that will actually construct the simulation.
+    env, obs_groups = make_isaac_env(
+        exp, extra_args,
+        on_env_cfg_finalized=partial(validate_launch, launcher_args=args_cli),
+    )
     env_info = EnvInfo.from_env(env, obs_groups)
     exp.set_env_info(env_info).resolve_env_info()
 

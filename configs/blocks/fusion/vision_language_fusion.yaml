@@ -1,0 +1,13 @@
+type: VisionLanguageFusionBlock
+# The image tokens' width and count, as the vision encoder gives them.
+vision_dim: ???
+num_tokens: ???
+# The fusion layers' width, which the instruction's tokens must arrive at.
+width: 256
+heads: 4
+blocks: 2
+# Channels each fused image token keeps in the readout, after the summary token:
+# output width = width + num_tokens * spatial_channels.
+spatial_channels: 4
+inputs: ???
+outputs: ???

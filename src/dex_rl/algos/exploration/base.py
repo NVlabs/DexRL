@@ -15,7 +15,9 @@ on-policy path), and call four methods:
 - :meth:`~IntrinsicRewardModule.train_rows` / :meth:`~IntrinsicRewardModule.train_step`
   — on-policy: the algorithm's minibatch rows of the cached stream (a host-side
   gather), then one training step on them through the module's bound optimizer
-  step, called from inside the algorithm's epoch loop.
+  step, called from inside the algorithm's epoch loop. A minibatch cut into
+  micro-batches is first shown whole to
+  :meth:`~IntrinsicRewardModule.whole_minibatch`.
 - :meth:`~IntrinsicRewardModule.advance_stats` — off-policy, once per update
   when the rank's shard published rows: advance the statistics from the fresh,
   time-ordered ring rows, locally. :meth:`~IntrinsicRewardModule.merge_across_ranks`
@@ -187,6 +189,14 @@ class IntrinsicRewardModule(ABC):
         """Rows ``idx`` of the cached :meth:`score_rollout` stream: the inputs of one
         :meth:`train_step`. The gather is the schedule's (host side), so that a recorded
         step reads only what it is handed."""
+
+    def whole_minibatch(self, idx: Tensor | slice, parts: int) -> dict[str, Tensor]:
+        """What the training step defines over a whole minibatch -- the rows ``idx`` of the
+        cached stream, which the schedule cuts into ``parts`` micro-batches -- computed on the
+        host before the cut: step inputs with one entry per row of ``idx`` (a draw made once
+        per minibatch, a count of the rows it keeps), of which the schedule adds each
+        micro-batch's rows to its :meth:`train_rows`. Default: none, as a mean over rows needs."""
+        return {}
 
     @abstractmethod
     def train_step(self, rows: dict[str, Tensor]) -> dict[str, Tensor]:

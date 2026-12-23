@@ -2,6 +2,7 @@
 auxiliary-prediction loss (built from plain l1/l2/mse/huber terms)."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Dict, List
 
@@ -11,6 +12,7 @@ from torch import Tensor
 
 from dex_rl.core.losses import Loss
 from dex_rl.utils.distributed import DistributedContext
+from dex_rl.utils.microbatch import WHOLE_MINIBATCH_PREFIX
 
 CLIP_DIAGNOSTICS = ("clip_frac", "old_approx_kl", "approx_kl", "kl_vs_behavior")
 ENSEMBLE_REDUCTIONS = ("min", "mean", "first")
@@ -355,6 +357,8 @@ class AuxLoss(Loss):
     Masked losses average usable
     predictions across batch, time and chunk dimensions and learner ranks.
     Invalid labels contribute neither loss, denominator nor running statistics.
+    A micro-batch divides by its whole minibatch's count and weighs by statistics
+    that advanced once over the whole minibatch (:meth:`whole_minibatch`).
     Production algorithms pass their distributed context explicitly. Omitting
     it keeps standalone losses local, even inside an initialized process group.
 
@@ -382,18 +386,53 @@ class AuxLoss(Loss):
         self._running_mean:  Dict[str, Tensor] = {}
         self._running_var:   Dict[str, Tensor] = {}
         self._running_count: Dict[str, int | Tensor] = {}
-        self.consumes = tuple(k for c in specs for k in (c.prediction_key, c.target_key)) + (
-            (mask_key,) if mask_key is not None else ()
+        # What a micro-batch is handed in place of its own (whole_minibatch): the minibatch's
+        # usable-label count and, per normalized prediction, its inverse-std weights.
+        self._denominator_key = f"{WHOLE_MINIBATCH_PREFIX}{self.name}_denominator"
+        self._weights_keys = {
+            c.prediction_key: f"{WHOLE_MINIBATCH_PREFIX}{self.name}_{c.prediction_key}_weights"
+            for c in specs
+            if c.normalize
+        }
+        self.consumes = (
+            tuple(k for c in specs for k in (c.prediction_key, c.target_key))
+            + ((mask_key, self._denominator_key) if mask_key is not None else ())
+            + tuple(self._weights_keys.values())
         )
         self.produces = tuple(c.prediction_key for c in specs)
+
+    def whole_minibatch(
+        self, view: Mapping[str, Tensor], idx: Tensor | slice, parts: int
+    ) -> Dict[str, Tensor]:
+        """The minibatch's usable-label count, pooled over the ranks and divided among its
+        ``parts`` micro-batches, whose losses the optimizer step weights ``1 / parts``; and for
+        a normalized prediction the inverse-std weights, after the running statistics advanced
+        over the whole minibatch's labels as :meth:`compute` advances them on a minibatch taken
+        whole. Every rank calls this once per minibatch (one collective under a mask)."""
+        handed: Dict[str, Tensor] = {}
+        valid = view[self.mask_key][idx] if self.mask_key is not None else None
+        if valid is not None:
+            handed[self._denominator_key] = pooled_valid_denominator(valid, self.dist) / parts
+        for c in self.specs:
+            if not c.normalize:
+                continue
+            gt = view[c.target_key][idx]
+            if valid is not None:
+                gt = torch.where(valid[..., None], gt, 0.0)
+            handed[self._weights_keys[c.prediction_key]] = self._update_running_stats(
+                c.prediction_key, gt, valid
+            )
+        return handed
 
     def compute(self, **kw) -> tuple[Tensor, dict[str, Tensor]]:
         total = next(kw[c.prediction_key] for c in self.specs).new_zeros((), dtype=torch.float32)
         per_prediction: dict[str, Tensor] = {}
         valid = kw[self.mask_key] if self.mask_key is not None else None
-        valid_denominator = (
-            pooled_valid_denominator(valid, self.dist) if valid is not None else None
-        )
+        valid_denominator = None
+        if self._denominator_key in kw:
+            valid_denominator = kw[self._denominator_key]
+        elif valid is not None:
+            valid_denominator = pooled_valid_denominator(valid, self.dist)
         for c in self.specs:
             pred = kw[c.prediction_key]
             gt   = kw[c.target_key]
@@ -407,9 +446,12 @@ class AuxLoss(Loss):
                     )
                 pred = torch.where(valid[..., None], pred, 0.0)
                 gt = torch.where(valid[..., None], gt, 0.0)
-            weights = (
-                self._update_running_stats(c.prediction_key, gt, valid) if c.normalize else 1.0
-            )
+            if not c.normalize:
+                weights = 1.0
+            elif self._weights_keys[c.prediction_key] in kw:
+                weights = kw[self._weights_keys[c.prediction_key]]
+            else:
+                weights = self._update_running_stats(c.prediction_key, gt, valid)
             if valid is None:
                 loss = _compute_aux_loss(pred, gt, c.loss_type, weights)
             else:

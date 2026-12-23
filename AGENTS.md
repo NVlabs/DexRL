@@ -134,7 +134,7 @@ coverage limitation in the MR.
   `algo_cfg.lr_scheduler.num_updates` (Linear) or `algo_cfg.lr_scheduler.T_max` (Cosine)
 - Do not let an override no-op silently — `apply_dex_rl_overrides` raises on a token it cannot apply; a host sharing the token stream filters with `unknown_overrides`, it does not ask dex-rl to ignore
 - Do not put composition logic (which samples, what order) back inside
-  `_iter_minibatches`, and do not make a planner read `seq_length` — the algorithm
+  `_iter_minibatch_plan`, and do not make a planner read `seq_length` — the algorithm
   computes `(total, chunk)`; the planner yields `(epoch, idx)` from them
 - Do not silence the `covers_all_once` check for a non-covering planner — make the
   features in `requires_full_coverage` coverage-tolerant and remove them from the set
@@ -176,7 +176,8 @@ The Python distribution declares its version, Python floor and base dependencies
 `setup.py`. The floor is 3.11 (`utils/recovery.py` uses `add_note`), and `ruff.toml`
 targets `py311` to match. The supported installation is editable from a source
 checkout, because `dex_rl.config_data.config_root()` requires the checkout configs
-tree. Gymnasium, logging/checkpoint clients, vision augmentation and `bench` (kernel
-benchmarks and the `warp`/`triton` `algo_cfg.gae_impl` options) are optional extras;
+tree. Gymnasium, logging/checkpoint clients, vision augmentation, `language` (the
+instruction text encoder and its table's cache) and `bench` (kernel benchmarks and the
+`warp`/`triton` `algo_cfg.gae_impl` options) are optional extras;
 Isaac Lab and Isaac Sim are installed separately, before dex-rl. Python dependency
 declarations do not select or qualify the simulator/CUDA environment.

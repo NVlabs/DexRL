@@ -68,6 +68,11 @@ class UpdateBlockConfig:
     lr_scheduler:   Optional[dict] = None
     num_epochs:     int = 4    # passes over the buffer per update
     minibatch_size: int | None = 512  # null: bound decision rows / num_epochs
+    #: Samples per forward and backward within a gradient step, in ``minibatch_size``'s unit;
+    #: None takes the minibatch in one. A minibatch is cut into equal micro-batches whose
+    #: gradients are accumulated before the one optimizer step: the same step, holding the
+    #: activations of ``micro_batch_size`` rows at a time (dex_rl.utils.microbatch).
+    micro_batch_size: Optional[int] = None
 
 
 @dataclass

@@ -2,6 +2,7 @@
 import torch
 
 from dex_rl.core.rollout_policy import RolloutPolicy
+from dex_rl.nn.text.instruction_table import VOCABULARY_DIGEST_KEY
 from tests.test_dagger import _make_policy
 
 
@@ -19,6 +20,15 @@ def test_a_policy_without_a_transform_claims_no_aux_key():
     assert rp.is_observed_aux_key("teacher_loc") is False
     rp.observe_step({"aux_info": {"mask_obs": torch.ones(2, 1, 4, 4)}})
     assert rp._last_masks is None
+
+
+def test_a_policy_without_an_instruction_reads_no_vocabulary():
+    """Only a policy that reads an instruction checks, and consumes, the env's vocabulary digest
+    (tests/test_vision_language_fusion.py)."""
+    rp = RolloutPolicy(policy=_make_policy())
+    rp.observe_step(None)
+    rp.observe_step({"aux_info": {VOCABULARY_DIGEST_KEY: torch.zeros(2, 1, dtype=torch.int64)}})
+    assert rp.is_observed_aux_key(VOCABULARY_DIGEST_KEY) is False
 
 
 def test_a_policy_with_a_transform_claims_only_mask_keys():

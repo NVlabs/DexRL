@@ -28,15 +28,15 @@ registers only `Isaac-Ant-Direct-v0` is not the same tutorial environment. Check
 the workspace revision instead of changing the task name until a command
 parses; the environment schema and preset API must also match.
 
-The steps below install the versions release 1.0.0 uses. Installing the latest
+The steps below install the versions release 1.1.0 uses. Installing the latest
 commit of each repository independently does not establish simulator or
 cross-package compatibility. For the full Dex stack, follow the
 [Dex installation guide](https://github.com/NVlabs/Dex#installation). Ant is a useful first task because its native learning recipe is bundled here.
 
 ## Install Isaac Sim and Isaac Lab
 
-Release 1.0.0 uses Linux x86_64, NVIDIA driver **580.65.06 or newer**, Python
-3.12, Isaac Sim 6.2.0.0 and Isaac Lab v3.0.0. Install `git`, `git-lfs` and `uv`
+Release 1.1.0 uses Linux x86_64, NVIDIA driver **580.65.06 or newer**, Python
+3.12, Isaac Sim 6.3.0.0 and Isaac Lab v3.1.0. Install `git`, `git-lfs` and `uv`
 first. The container route also needs Docker and the NVIDIA Container Toolkit.
 
 Choose one route. Both leave you in `~/dex-rl-release` with the simulator
@@ -51,25 +51,27 @@ mkdir -p ~/dex-rl-release
 cd ~/dex-rl-release
 uv venv --python 3.12 --seed env_isaaclab
 source env_isaaclab/bin/activate
-uv pip install "isaacsim[all,extscache]==6.2.0.0" \
+uv pip install "isaacsim[all,extscache]==6.3.0.0" \
     --extra-index-url https://pypi.nvidia.com \
     --index-strategy unsafe-best-match --prerelease=allow
-uv pip install -U torch==2.11.0 torchvision==0.26.0 \
-    --index-url https://download.pytorch.org/whl/cu130
 git lfs install
 git clone https://github.com/isaac-sim/IsaacLab.git IsaacLab
-git -C IsaacLab checkout --detach v3.0.0
-(cd IsaacLab && ./isaaclab.sh -i 'mimic,teleop,visualizer' && ./isaaclab.sh -i 'ov[ovrtx]')
+git -C IsaacLab checkout --detach v3.1.0
+(cd IsaacLab && UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV" uv sync --frozen --inexact --no-dev \
+    --extra isaacsim --extra sb3 --extra skrl --extra rl-games --extra rsl-rl \
+    --extra ovrtx --extra fovi --extra video)
+python -c 'from isaaclab.cli.prebundles import repoint_prebundle_packages; repoint_prebundle_packages()'
 ```
+
+Isaac Lab's lock installs its dependencies, including PyTorch, into the active venv.
 
 ### Container
 
-Use NVIDIA's public [Isaac Lab 3.0.0 image](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/isaac-lab/tags):
+Use the public Isaac Lab 3.1.0 image on
+[NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/isaac-lab/tags), pinned by digest:
 
 ```bash
-BASE_IMAGE=nvcr.io/nvidia/isaac-lab:3.0.0@sha256:f70acc9ed3bc3fc67099a0c5715379c432cc9965623cabbaf54f74599997e245
-docker pull "$BASE_IMAGE"
-docker run --rm -it --gpus all --entrypoint bash "$BASE_IMAGE"
+docker run --rm -it --gpus all --entrypoint bash nvcr.io/nvidia/isaac-lab:3.1.0@sha256:ebb5720b0da15bd47cc579541c08b05ec37fd7c82a19a91bb5e5ad4114dce478
 ```
 
 Inside the container, activate its environment and create a workspace:
@@ -84,7 +86,8 @@ The image supplies the simulator dependencies. Files created inside this
 container are removed when it exits.
 
 On either route, run the remaining commands with the activated environment's
-`python`. Do not use `uv run` or `uv sync` inside the Lab checkout: they can
+`python`. After installing DexRL, do not use `uv run` or repeat `uv sync` inside
+the Lab checkout: they can
 restore its locked versions over packages installed below. Before launching
 Isaac Sim, review and accept NVIDIA's Isaac Sim EULA. For unattended startup
 after accepting its terms, set `export OMNI_KIT_ACCEPT_EULA=YES` in the shell
@@ -96,7 +99,7 @@ From `~/dex-rl-release`, with the environment above still active, clone the
 public release and install it:
 
 ```bash
-git clone --branch release/1.0.0 https://github.com/NVlabs/DexRL.git dex-rl
+git clone --branch release/1.1.0 https://github.com/NVlabs/DexRL.git dex-rl
 cd dex-rl
 uv pip install -e ".[gym,logging]" "setuptools>=64,<80" "wandb>=0.29,<0.30"
 ```

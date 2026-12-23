@@ -1,4 +1,5 @@
-"""Verify PPO._iter_minibatches behavior after Phase C sharded-buffer redesign.
+"""Verify PPO's minibatch schedule (``_iter_minibatch_plan``, then ``_gather_minibatch``)
+after the Phase C sharded-buffer redesign.
 
 Phase C removes the strided minibatch partition (mb_idx % ws != rank) that was
 added in Task 9. With the env-sharded buffer, each DDP rank holds its own
@@ -20,7 +21,7 @@ pytestmark = pytest.mark.replay_buffer
 
 
 class _FakeBuffer:
-    """Minimal Buffer stand-in to drive _iter_minibatches."""
+    """Minimal Buffer stand-in to drive the minibatch schedule."""
     def __init__(self, T, N):
         self.T = T
         self.N = N
@@ -30,7 +31,7 @@ class _FakeBuffer:
 
 
 def _build_ppo_for_iter_only(num_envs, T, minibatch_size, seq_length, world_size, global_rank):
-    """Build a barely-instantiated PPO with just enough state to call _iter_minibatches."""
+    """Build a barely-instantiated PPO with just enough state to plan and gather minibatches."""
     from dex_rl.algos.ppo.algo import PPO
     from dex_rl.utils.distributed import DistributedContext
 
@@ -53,22 +54,27 @@ def _build_ppo_for_iter_only(num_envs, T, minibatch_size, seq_length, world_size
     return ppo
 
 
+def _minibatches(ppo):
+    """The update's minibatches as the schedule builds them: planned, then gathered."""
+    return [ppo._gather_minibatch(epoch, idx) for epoch, idx in ppo._iter_minibatch_plan()]
+
+
 def test_chunk_minibatch_uses_all_acquired_rounds() -> None:
     ppo = _build_ppo_for_iter_only(2, 2, 6, 1, 1, 0)
     ppo.action_chunk_size = 4
     # Three acquired rounds, although the buffer metadata describes one round.
     ppo._flat_view = {"obs": torch.arange(12).float().reshape(12, 1)}
-    batches = list(ppo._iter_minibatches())
+    batches = _minibatches(ppo)
     assert len(batches) == 2
     torch.testing.assert_close(
         torch.cat([batch["obs"] for batch in batches]), ppo._flat_view["obs"]
     )
     ppo.minibatch_size = 13
     with pytest.raises(ValueError, match="13.*12 decision rows"):
-        list(ppo._iter_minibatches())
+        list(ppo._iter_minibatch_plan())
 
 
-def test_iter_minibatches_all_batches_per_rank_world_size_2():
+def test_minibatches_all_batches_per_rank_world_size_2():
     """With world_size=2 and env-sharded buffer, each rank iterates ALL its
     minibatches (not a subset). Data parallelism comes from the sharded buffer,
     not from striding over minibatches.
@@ -81,8 +87,8 @@ def test_iter_minibatches_all_batches_per_rank_world_size_2():
     ppo_rank1 = _build_ppo_for_iter_only(num_envs=8, T=4, minibatch_size=8, seq_length=1,
                                           world_size=2, global_rank=1)
 
-    batches_r0 = list(ppo_rank0._iter_minibatches())
-    batches_r1 = list(ppo_rank1._iter_minibatches())
+    batches_r0 = _minibatches(ppo_rank0)
+    batches_r1 = _minibatches(ppo_rank1)
 
     # Phase C: both ranks yield ALL 4 minibatches
     assert len(batches_r0) == 4, f"rank0 expected 4 minibatches, got {len(batches_r0)}"
@@ -102,15 +108,15 @@ def test_iter_minibatches_all_batches_per_rank_world_size_2():
     assert torch.equal(all_obs, torch.arange(32).float())
 
 
-def test_iter_minibatches_single_rank_unchanged():
+def test_minibatches_single_rank_unchanged():
     """world_size=1 produces all minibatches (back-compat for single-learner)."""
     ppo = _build_ppo_for_iter_only(num_envs=8, T=4, minibatch_size=8, seq_length=1,
                                     world_size=1, global_rank=0)
-    batches = list(ppo._iter_minibatches())
+    batches = _minibatches(ppo)
     assert len(batches) == 4    # 32 samples / minibatch_size 8
 
 
-def test_iter_minibatches_shuffled_independent_per_rank():
+def test_minibatches_shuffled_independent_per_rank():
     """With shuffle_data=True and world_size=2, each rank shuffles independently.
 
     Post-Phase-C: no shared-seed coordination needed because each rank's data
@@ -129,8 +135,8 @@ def test_iter_minibatches_shuffled_independent_per_rank():
     ppo_rank1.shuffle_data = True
     ppo_rank1.planner.shuffle = True   # the planner owns the shuffle decision
 
-    batches_r0 = list(ppo_rank0._iter_minibatches())
-    batches_r1 = list(ppo_rank1._iter_minibatches())
+    batches_r0 = _minibatches(ppo_rank0)
+    batches_r1 = _minibatches(ppo_rank1)
 
     # Both ranks yield all 4 minibatches (no partition)
     assert len(batches_r0) == 4
@@ -147,7 +153,7 @@ def test_iter_minibatches_shuffled_independent_per_rank():
 # The plan is sized from the training view, not from one round of the buffer
 # ---------------------------------------------------------------------------
 
-def test_iter_minibatches_sizes_the_flat_plan_from_the_view_not_one_round():
+def test_minibatch_plan_sizes_the_flat_plan_from_the_view_not_one_round():
     """A multi-round acquire hands over T*N*batch_rounds rows; the plan must
     cover the view, not buffer.T * buffer.N (one round)."""
     T, N = 4, 8
@@ -155,7 +161,7 @@ def test_iter_minibatches_sizes_the_flat_plan_from_the_view_not_one_round():
                                     world_size=1, global_rank=0)
     rows = T * 2 * N
     ppo._flat_view = {'obs': torch.arange(rows).view(rows, 1).float()}
-    batches = list(ppo._iter_minibatches())
+    batches = _minibatches(ppo)
     assert len(batches) == rows // 8
     idx = torch.cat([torch.arange(rows)[b['_batch_idx']] for b in batches])
     assert torch.equal(idx.sort().values, torch.arange(rows))
@@ -175,7 +181,7 @@ def _two_round_slot_buffer(T, N):
     return buf
 
 
-def test_iter_minibatches_covers_every_row_of_a_two_round_slot_buffer_batch():
+def test_minibatches_cover_every_row_of_a_two_round_slot_buffer_batch():
     """batch_slots=2N: SlotBuffer hands over both rounds and Batch.flat exposes
     T*2N rows; each is planned exactly once per epoch, so the rows the consume
     accounts as trained were all gathered (shared by PPO and DAgger)."""
@@ -189,7 +195,7 @@ def test_iter_minibatches_covers_every_row_of_a_two_round_slot_buffer_batch():
         ppo._flat_view, ppo._rnn_initials = batch.flat()
         rows = ppo._flat_view['obs'].shape[0]
         assert rows == T * 2 * N
-        batches = list(ppo._iter_minibatches())
+        batches = _minibatches(ppo)
     idx = torch.cat([torch.arange(rows)[b['_batch_idx']] for b in batches])
     assert torch.equal(idx.sort().values, torch.arange(rows))
     obs = torch.cat([b['obs'].flatten() for b in batches])

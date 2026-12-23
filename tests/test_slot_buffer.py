@@ -667,7 +667,7 @@ def test_slot_metadata_broadcast_per_sample_is_uniform_within_every_window():
     # not uniform. That holds because a sequence window never straddles slots
     # and window w maps to column w // windows_per_env — the env-major layout
     # both views promise. Pinned end-to-end: table -> broadcast -> views ->
-    # _iter_minibatches -> VersionStratifiedBatchSampler sees the slot's version.
+    # _iter_minibatch_plan -> VersionStratifiedBatchSampler sees the slot's version.
     from test_minibatch_planner import _bare_ppo
 
     from dex_rl.algos.batch_samplers import VersionStratifiedBatchSampler
@@ -688,7 +688,8 @@ def test_slot_metadata_broadcast_per_sample_is_uniform_within_every_window():
         ppo = _bare_ppo({k: v.clone() for k, v in seq.items()}, seq_length=L,
                         minibatch_size=2 * L, planner=VersionStratifiedBatchSampler())
         seen = torch.zeros(windows_per_env * n, dtype=torch.int64)
-        for mb in ppo._iter_minibatches():                # would raise on a non-uniform window
+        for epoch, idx in ppo._iter_minibatch_plan():     # would raise on a non-uniform window
+            mb = ppo._gather_minibatch(epoch, idx)
             w = mb["_batch_idx"]
             assert torch.equal(mb["_version"],
                                slot_version[w // windows_per_env].unsqueeze(1).expand(-1, L))

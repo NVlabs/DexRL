@@ -5,5 +5,13 @@ from dex_rl.nn.blocks.action_heads.gaussian import (  # noqa: F401
     GaussianActionHeadBlock,
     GaussianActionHeadConfig,
 )
+from dex_rl.nn.blocks.action_heads.motor_gaze_gaussian import (  # noqa: F401
+    MotorGazeGaussianActionHeadBlock,
+    MotorGazeGaussianActionHeadConfig,
+)
 
-__all__ = ["ActionHeadBlock", "GaussianActionHeadBlock", "GaussianActionHeadConfig"]
+__all__ = [
+    "ActionHeadBlock",
+    "GaussianActionHeadBlock", "GaussianActionHeadConfig",
+    "MotorGazeGaussianActionHeadBlock", "MotorGazeGaussianActionHeadConfig",
+]

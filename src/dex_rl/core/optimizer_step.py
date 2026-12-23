@@ -451,6 +451,9 @@ class OptimizerStep:
             raise RuntimeError(
                 f"{self.where} has no forward; it steps accumulated gradients (zero_grad / step)."
             )
+        part, parts = self.runner.part
+        if parts > 1:
+            return self._run_part(inputs, part, parts)
         with self.runner.autocast(self.amp):
             loss, logs, diagnostics = self.forward(inputs)
         norm = self.protocol.step(loss)
@@ -462,6 +465,43 @@ class OptimizerStep:
         return metrics, diagnostics
 
     __call__ = run
+
+    def _run_part(
+        self, inputs: dict[str, Any], part: int, parts: int
+    ) -> tuple[dict[str, Tensor], dict[str, Any]]:
+        """The step on one of a minibatch's ``parts`` equal micro-batches: the forward and the
+        backward of this one, its loss weighted ``1 / parts`` so that the parts' gradients sum to
+        the gradient of the minibatch's mean loss, and after the last part the clip and the one
+        optimizer step. The sum holds for a term that is a mean over rows; a term that divides
+        by a count or normalizes by moments of the whole minibatch reads them from ``inputs``,
+        where the schedule put what it computed before the first part
+        (``Algorithm._whole_minibatch_inputs``). The metrics are this part's; the gradient norm
+        and the skip verdict come with the last part. Every part but the last leaves its gradient
+        on this rank: the ranks average once, on what the parts accumulated.
+        """
+        # The bind refuses this by config key for the two update blocks, before their steps
+        # exist (Algorithm._check_micro_batches). Here it is the step's own: whatever step a
+        # schedule runs inside minibatch_part, a subclass's among them, is read as it is.
+        if self.scaled:
+            raise ValueError(
+                f"{self.where}: micro-batches under an enabled GradScaler (fp16 amp). The scaler "
+                f"owns the step and unscales one backward's gradient; use amp_dtype bf16 or fp32."
+            )
+        last = part == parts - 1
+        if part == 0:
+            self.zero_grad()
+        with self.runner.dist.gradient_sync(last):
+            with self.runner.autocast(self.amp):
+                loss, logs, diagnostics = self.forward(inputs)
+            (loss / parts).backward()
+        metrics = dict(logs)
+        if self.total_metric is not None:
+            metrics[self.total_metric] = loss.detach()
+        if last:
+            norm = self.protocol.step(None)
+            if self.clip:
+                metrics.update(self._grad_metrics(norm))
+        return metrics, diagnostics
 
     def zero_grad(self) -> None:
         # In place under a recording (the graphs accumulate into the addresses they recorded);
@@ -586,9 +626,9 @@ class DeviceDropStep(StepProtocol):
 
     def step(self, loss: Tensor | None) -> Tensor:
         s = self.owner
-        assert loss is not None, f"{s.where}: an accumulated step takes the host-read protocol"
-        s.optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+        if loss is not None:
+            s.optimizer.zero_grad(set_to_none=True)
+            loss.backward()
         s.allreduce()
         grads = [p.grad for p in s.params if p.grad is not None]
         finite = torch.stack([torch.isfinite(g).all() for g in grads]).all()
@@ -604,4 +644,4 @@ class DeviceDropStep(StepProtocol):
             for p, saved in zip(s.params, self._saved):
                 p.copy_(torch.where(finite, p, saved))
         s.runner.dist.count_nonfinite_skip((~finite).to(grads[0].dtype))
-        return loss.detach().new_zeros(())
+        return grads[0].new_zeros(())

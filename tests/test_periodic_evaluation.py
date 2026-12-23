@@ -226,6 +226,40 @@ def test_evaluation_synchronized_autoreset_keeps_requested_observation_cadence(
     assert result.episode_lengths == [2.0] * num_envs
 
 
+def test_evaluation_refuses_an_env_that_does_not_state_what_the_policy_holds() -> None:
+    # A policy played against an env whose indices count something else acts on the wrong
+    # rows without a word, as at collection, where the rollout policy refuses it.
+    class StatedPolicy(_EvalPolicy):
+        def env_stated_values(self) -> dict[str, tuple[int, str]]:
+            return {"vocabulary": (7, "policy block 'tokens' holds")}
+
+    class StatingEnv(_CounterEnv):
+        def __init__(self, stated: int) -> None:
+            super().__init__(num_envs=2)
+            self.stated = stated
+
+        def reset(self) -> tuple[dict[str, torch.Tensor], dict]:
+            obs, _ = super().reset()
+            return obs, {"aux_info": {"vocabulary": torch.full((2, 1), self.stated)}}
+
+    runtime = PolicyRuntime(
+        StatedPolicy(num_envs=2),
+        device="cpu",
+        num_envs=2,
+        clip_observations=None,
+        clip_actions=None,
+    )
+
+    result = EvaluationRunner(runtime, StatingEnv(7), num_envs=2, device="cpu").run(max_env_steps=4)
+    assert result.env_steps == 4
+    with pytest.raises(
+        ValueError, match="the env's vocabulary is 8, not the 7 that policy block 'tokens' holds"
+    ):
+        EvaluationRunner(runtime, StatingEnv(8), num_envs=2, device="cpu").run(max_env_steps=4)
+    with pytest.raises(ValueError, match="the env's info carries no vocabulary"):
+        EvaluationRunner(runtime, _CounterEnv(2), num_envs=2, device="cpu").run(max_env_steps=4)
+
+
 def test_evaluation_runner_uses_runtime_and_restores_nested_module_modes() -> None:
     policy = _EvalPolicy(num_envs=2)
     runtime = PolicyRuntime(

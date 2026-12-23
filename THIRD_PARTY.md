@@ -25,3 +25,12 @@ that source reference is retained here.
 
 These copied helpers are distinct from the optional torchvision Python package
 installed by the `vision` extra. The package is obtained separately by the user.
+
+## Cosmos3-Edge instruction text encoder
+
+The `InstructionTokensBlock` preset `configs/blocks/encoders/instruction_tokens.yaml`
+defaults its frozen instruction text encoder to `nvidia/Cosmos3-Edge`, pinned to commit
+`6f58f6b4c91288838e60b6bcb2cc45d997e961de`. The model is not bundled: through the
+`language` extra, `src/dex_rl/nn/text/cosmos_edge.py` fetches it from Hugging Face at that
+commit. The repository is public and not gated; its model card names the
+[OpenMDW 1.1 license](https://openmdw.ai/license/1-1/).
